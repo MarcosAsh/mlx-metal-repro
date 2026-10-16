@@ -21,3 +21,6 @@ jobs:
         continue-on-error: true
       - if: always()
         run: python narrow.py
+        continue-on-error: true
+      - if: always()
+        run: python narrow2.py
