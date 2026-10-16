@@ -1,0 +1,20 @@
+name: metal repro
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  repro:
+    strategy:
+      fail-fast: false
+      matrix:
+        mlx: ["0.32.3", "0.32.4"]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install "mlx==${{ matrix.mlx }}" numpy
+      - run: python patches3d_repro.py
