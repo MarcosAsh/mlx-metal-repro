@@ -24,3 +24,5 @@ jobs:
         continue-on-error: true
       - if: always()
         run: python narrow2.py
+      - if: always()
+        run: python minimal.py
