@@ -18,3 +18,6 @@ jobs:
           python-version: "3.11"
       - run: pip install "mlx==${{ matrix.mlx }}" numpy
       - run: python patches3d_repro.py
+        continue-on-error: true
+      - if: always()
+        run: python narrow.py
