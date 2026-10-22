@@ -11,24 +11,10 @@ index 0cd290ab8..313c78303 100644
    instantiate_reduce_functions(name, int32, int32_t, bool, op)       \
    instantiate_reduce_functions(name, int64, int64_t, bool, op)       \
 diff --git a/mlx/backend/metal/reduce.cpp b/mlx/backend/metal/reduce.cpp
-index 5d9f6d43c..8f4516ace 100644
+index 5d9f6d43c..d2ed1b08a 100644
 --- a/mlx/backend/metal/reduce.cpp
 +++ b/mlx/backend/metal/reduce.cpp
-@@ -294,9 +294,10 @@ std::pair<Dtype, Dtype> remap_reduce_types(
-     }
-     return {in.dtype(), in.dtype()};
-   } else if (op_name == "and" || op_name == "or") {
--    // Integers can be tested as whatever type has the same width, since only
--    // their bits matter. Floats cannot: -0.0 compares equal to zero but has a
--    // bit set, so it has to be tested as a float.
-+    // Integers can be tested as whatever integer type has the same width,
-+    // since only their bits matter. A bool must hold 0 or 1, so int8 and uint8
-+    // use int8. Floats cannot: -0.0 compares equal to zero but has a bit set,
-+    // so it has to be tested as a float.
-     switch (in.dtype()) {
-       case float16:
-         return {float16, bool_};
-@@ -309,8 +310,10 @@ std::pair<Dtype, Dtype> remap_reduce_types(
+@@ -309,8 +309,11 @@ std::pair<Dtype, Dtype> remap_reduce_types(
        default:
          break;
      }
@@ -36,6 +22,7 @@ index 5d9f6d43c..8f4516ace 100644
 +    if (in.dtype() == bool_) {
        return {bool_, bool_};
 +    } else if (in.dtype().size() == 1) {
++      // A Metal bool must hold 0 or 1, so read int8 and uint8 as int8.
 +      return {int8, bool_};
      } else if (in.dtype().size() == 2) {
        return {int16, bool_};
