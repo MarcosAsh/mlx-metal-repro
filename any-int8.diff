@@ -11,10 +11,24 @@ index 0cd290ab8..313c78303 100644
    instantiate_reduce_functions(name, int32, int32_t, bool, op)       \
    instantiate_reduce_functions(name, int64, int64_t, bool, op)       \
 diff --git a/mlx/backend/metal/reduce.cpp b/mlx/backend/metal/reduce.cpp
-index 5d9f6d43c..559f6fb20 100644
+index 5d9f6d43c..8f4516ace 100644
 --- a/mlx/backend/metal/reduce.cpp
 +++ b/mlx/backend/metal/reduce.cpp
-@@ -309,8 +309,11 @@ std::pair<Dtype, Dtype> remap_reduce_types(
+@@ -294,9 +294,10 @@ std::pair<Dtype, Dtype> remap_reduce_types(
+     }
+     return {in.dtype(), in.dtype()};
+   } else if (op_name == "and" || op_name == "or") {
+-    // Integers can be tested as whatever type has the same width, since only
+-    // their bits matter. Floats cannot: -0.0 compares equal to zero but has a
+-    // bit set, so it has to be tested as a float.
++    // Integers can be tested as whatever integer type has the same width,
++    // since only their bits matter. A bool must hold 0 or 1, so int8 and uint8
++    // use int8. Floats cannot: -0.0 compares equal to zero but has a bit set,
++    // so it has to be tested as a float.
+     switch (in.dtype()) {
+       case float16:
+         return {float16, bool_};
+@@ -309,8 +310,10 @@ std::pair<Dtype, Dtype> remap_reduce_types(
        default:
          break;
      }
@@ -22,16 +36,15 @@ index 5d9f6d43c..559f6fb20 100644
 +    if (in.dtype() == bool_) {
        return {bool_, bool_};
 +    } else if (in.dtype().size() == 1) {
-+      // A bool must hold 0 or 1, so other 1 byte values are not read as bool.
 +      return {int8, bool_};
      } else if (in.dtype().size() == 2) {
        return {int16, bool_};
      } else if (in.dtype().size() == 4) {
 diff --git a/python/tests/test_reduce.py b/python/tests/test_reduce.py
-index b46dcee1e..00de78f72 100644
+index b46dcee1e..209237d10 100644
 --- a/python/tests/test_reduce.py
 +++ b/python/tests/test_reduce.py
-@@ -340,6 +340,26 @@ class TestReduce(mlx_tests.MLXTestCase):
+@@ -340,6 +340,27 @@ class TestReduce(mlx_tests.MLXTestCase):
                  getattr(np, op)(x_np, axis=1).tolist(),
              )
  
@@ -41,36 +54,21 @@ index b46dcee1e..00de78f72 100644
 +            for shape, axis in [
 +                ((70,), None),
 +                ((4, 33), 1),
++                ((4096, 64), 1),
 +                ((3, 7, 9), (1, 2)),
 +                ((33, 4), 0),
 +                ((8, 5000), 0),
 +            ]:
 +                with self.subTest(dtype=dtype, shape=shape, axis=axis):
-+                    x_np = np.zeros(shape, dtype=dtype)
-+                    x_np.reshape(-1)[::5] = 2
-+                    for x_np in [x_np, x_np + 2]:
-+                        x_mx = mx.array(x_np)
++                    some = np.zeros(shape, dtype=dtype)
++                    some.reshape(-1)[::5] = 2
++                    for a_np in [some, some + 2]:
++                        a_mx = mx.array(a_np)
 +                        for op in ["any", "all"]:
-+                            out = getattr(mx, op)(x_mx, axis=axis)
-+                            ref = getattr(np, op)(x_np, axis=axis)
++                            out = getattr(mx, op)(a_mx, axis=axis)
++                            ref = getattr(np, op)(a_np, axis=axis)
 +                            self.assertTrue(np.array_equal(out, ref))
 +
      def test_large_offsets(self):
          # Row r holds r % 251 and row 2**15 starts at offset 2**31, so any
          # reduction that narrows offsets or sizes to 32 bits reads the wrong
-diff --git a/tests/ops_tests.cpp b/tests/ops_tests.cpp
-index da0f9e287..e81d56cc5 100644
---- a/tests/ops_tests.cpp
-+++ b/tests/ops_tests.cpp
-@@ -1293,6 +1293,11 @@ TEST_CASE("test reduction ops") {
-     x = array({true, false, true, false, false, false}, {2, 3});
-     CHECK(array_equal(any(x, 1), array({true, false})).item<bool>());
-     CHECK(array_equal(any(x, 0), array({true, false, true})).item<bool>());
-+
-+    x = array({0, 2}, {2}, int8);
-+    CHECK_EQ(any(x).item<bool>(), true);
-+    x = array({4, 4, 2, 6}, {1, 4}, uint8);
-+    CHECK(array_equal(any(x, 1), array({true})).item<bool>());
-   }
- 
-   // Test max and min

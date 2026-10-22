@@ -33,7 +33,7 @@ jobs:
         run: |
           cmake -S mlx -B cbuild -DMLX_BUILD_PYTHON_BINDINGS=OFF -DMLX_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
           cmake --build cbuild --target tests -j 4
-          ./cbuild/tests/tests -tc="test reduction ops"
+          ./cbuild/tests/tests -tc="test reduction ops"  # unchanged by the diff, sanity only
         continue-on-error: true
       - run: python bench_any.py
       - run: python bench_any.py
