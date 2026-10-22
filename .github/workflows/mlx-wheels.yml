@@ -1,0 +1,38 @@
+name: mlx wheels
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        patched: [false, true]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout c6abf0dbb
+      - name: Apply the diff
+        if: matrix.patched
+        run: git -C mlx apply ../any-int8.diff
+      - name: Runner info
+        run: |
+          sw_vers
+          xcrun --show-sdk-version
+          xcrun --show-sdk-path
+          xcrun -sdk macosx metal --version
+      - run: pip install build numpy
+      - run: CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
+      - name: Check metallib
+        run: |
+          ls -la dist
+          for w in dist/*.whl; do unzip -l "$w" | grep -i metallib; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.patched && 'patched' || 'main' }}
+          path: dist/*.whl
