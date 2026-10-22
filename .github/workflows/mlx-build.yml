@@ -16,26 +16,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout b6642e604
+      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout c6abf0dbb
       - name: Apply the new tests only
         if: ${{ !matrix.patched }}
-        run: git -C mlx apply --include='python/tests/*' --include='tests/*' ../reshape-flags.diff
+        run: git -C mlx apply --include='python/tests/*' --include='tests/*' ../any-int8.diff
       - name: Apply the full diff
         if: matrix.patched
-        run: git -C mlx apply ../reshape-flags.diff
+        run: git -C mlx apply ../any-int8.diff
       - run: git -C mlx diff --stat
       - run: pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip install ./mlx
-      - run: python minimal.py
-      - run: python view_check.py
-      - run: python -m unittest -v test_conv.TestConv.test_conv_3D_output_reshape_transpose
+      - run: python probe.py gpu
+      - run: python -m unittest -v test_reduce
         working-directory: mlx/python/tests
         continue-on-error: true
-      - name: C++ reshape and view tests on Metal
+      - name: C++ reduction tests on Metal
         run: |
           cmake -S mlx -B cbuild -DMLX_BUILD_PYTHON_BINDINGS=OFF -DMLX_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
           cmake --build cbuild --target tests -j 4
-          ./cbuild/tests/tests -tc="test reshape","test view"
+          ./cbuild/tests/tests -tc="test reduction ops"
         continue-on-error: true
+      - run: python bench_any.py
+      - run: python bench_any.py
       - if: matrix.patched
         run: python -m unittest discover -s . 2>&1 | tail -40
         working-directory: mlx/python/tests
