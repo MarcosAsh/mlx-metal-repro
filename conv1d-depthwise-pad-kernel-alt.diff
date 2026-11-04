@@ -1,0 +1,107 @@
+diff --git a/mlx/backend/metal/conv.cpp b/mlx/backend/metal/conv.cpp
+index 45b738d64..566440472 100644
+--- a/mlx/backend/metal/conv.cpp
++++ b/mlx/backend/metal/conv.cpp
+@@ -1493,7 +1493,8 @@ void depthwise_conv_1D_gpu(
+     metal::Device& d,
+     const array& in,
+     const array& wt,
+-    array& out) {
++    array& out,
++    int padding) {
+   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
+   std::string base_name;
+   base_name.reserve(32);
+@@ -1528,6 +1529,9 @@ void depthwise_conv_1D_gpu(
+   }
+ 
+   compute_encoder.set_bytes(K, 4);
++  auto L = in.shape(1);
++  compute_encoder.set_bytes(L, 5);
++  compute_encoder.set_bytes(padding, 6);
+   auto group_dims = get_block_dims(D, Tout, B);
+   MTL::Size grid_dims = MTL::Size(D, Tout, B);
+ 
+@@ -1557,8 +1561,8 @@ void conv_1D_gpu(
+   int O = wt.shape(0);
+   // Fast path for fully separable 1D convolution
+   if (is_idil_one && (groups == C) && groups == O && wt_strides[0] == 1 &&
+-      wt_dilation[0] == 1 && padding[0] == 0 && !flip) {
+-    depthwise_conv_1D_gpu(s, d, in, wt, out);
++      wt_dilation[0] == 1 && !flip) {
++    depthwise_conv_1D_gpu(s, d, in, wt, out, padding[0]);
+     return;
+   }
+ 
+diff --git a/mlx/backend/metal/kernels/conv.metal b/mlx/backend/metal/kernels/conv.metal
+index a16ae8a27..73b4c6f46 100644
+--- a/mlx/backend/metal/kernels/conv.metal
++++ b/mlx/backend/metal/kernels/conv.metal
+@@ -306,14 +306,21 @@ template <typename T, typename IdxT>
+     device T* out [[buffer(2)]],
+     constant const IdxT strides[3],
+     constant const int& kernel_size,
++    constant const int& in_size,
++    constant const int& padding,
+     uint3 tid [[thread_position_in_grid]],
+     uint3 grid_dim [[threads_per_grid]]) {
+   out += (tid.z * static_cast<IdxT>(grid_dim.y) + tid.y) * grid_dim.x + tid.x;
+-  in += tid.z * strides[0] + tid.y * strides[1] + tid.x * strides[2];
++
++  // Skip the taps that fall in the padding
++  int start = static_cast<int>(tid.y) - padding;
++  int k_begin = max(0, -start);
++  int k_end = min(kernel_size, in_size - start);
++  in += tid.z * strides[0] + (start + k_begin) * strides[1] + tid.x * strides[2];
+   w += tid.x * kernel_size;
+ 
+   float acc = 0.0;
+-  for (int i = 0; i < kernel_size; ++i) {
++  for (int i = k_begin; i < k_end; ++i) {
+     acc += static_cast<float>(in[0]) * w[i];
+     in += strides[1];
+   }
+diff --git a/python/tests/test_conv.py b/python/tests/test_conv.py
+index 7c8fee497..34d7c21b5 100644
+--- a/python/tests/test_conv.py
++++ b/python/tests/test_conv.py
+@@ -1683,6 +1683,39 @@ class TestConv(mlx_tests.MLXTestCase):
+         mx.eval(y)
+         self.assertEqual(tuple(y.shape), (1, 16, 64))
+ 
++    def test_conv1d_depthwise_end_padding(self):
++        # Compare with the same conv on an input that is padded first
++        mx.random.seed(0)
++        for C, k, (lo, hi) in product((1, 4), (2, 3), ((0, 1), (0, 2), (1, 2))):
++            with self.subTest(C=C, k=k, padding=(lo, hi)):
++                x = mx.random.normal((2, 8, C))
++                w = mx.random.normal((C, k, 1))
++                out = mx.conv_general(x, w, padding=([lo], [hi]), groups=C)
++                x_pad = mx.pad(x, [(0, 0), (lo, hi), (0, 0)])
++                expected = mx.conv_general(x_pad, w, groups=C)
++                self.assertTrue(mx.allclose(out, expected, atol=1e-5))
++
++        # The input grad of this flipped conv has only end padding
++        for C, k in product((1, 4), (2, 3)):
++            with self.subTest(C=C, k=k, flip=True):
++                x = mx.random.normal((2, 8, C))
++                w = mx.random.normal((C, k, 1))
++                cotan = mx.random.normal((2, 8, C))
++
++                def f(a, b):
++                    return mx.conv_general(
++                        a, b, padding=([k - 1], [0]), flip=True, groups=C
++                    )
++
++                def f_ref(a, b):
++                    a = mx.pad(a, [(0, 0), (k - 1, 0), (0, 0)])
++                    return mx.conv_general(a, b, flip=True, groups=C)
++
++                _, grads = mx.vjp(f, [x, w], [cotan])
++                _, expected = mx.vjp(f_ref, [x, w], [cotan])
++                for g, e in zip(grads, expected):
++                    self.assertTrue(mx.allclose(g, e, atol=1e-5))
++
+     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+     def test_conv2d_large_output_channels(self):
+         x = mx.random.normal((1, 33, 33, 5))
