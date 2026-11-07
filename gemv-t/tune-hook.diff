@@ -1,0 +1,26 @@
+diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
+index 3de3ffd7e..5cf43e45d 100644
+--- a/mlx/backend/metal/matmul.cpp
++++ b/mlx/backend/metal/matmul.cpp
+@@ -4,6 +4,8 @@
+ #include <cassert>
+ #include <numeric>
+ #include <optional>
++#include <cstdio>
++#include <cstdlib>
+ #include <sstream>
+ 
+ #include "mlx/backend/common/broadcasting.h"
+@@ -1260,6 +1262,12 @@ void gemv_axbpy(
+     // Specialized kernel for very small outputs
+     tn = out_vector_len < tn ? 1 : tn;
+ 
++    // TUNING HOOK, private CI only: MLX_GEMV_T_CONFIG="bm,bn,sm,sn,tm,tn"
++    // overrides the tile config. Needs a MLX_METAL_JIT build.
++    if (const char* cfg = std::getenv("MLX_GEMV_T_CONFIG"); cfg && *cfg) {
++      std::sscanf(cfg, "%d,%d,%d,%d,%d,%d", &bm, &bn, &sm, &sn, &tm, &tn);
++    }
++
+     n_out_per_tgp = bn * sn * tn;
+     kname << "gemv_t_" << type_to_name(out);
+ 

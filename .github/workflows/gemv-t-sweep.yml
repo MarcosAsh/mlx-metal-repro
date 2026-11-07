@@ -1,0 +1,62 @@
+name: gemv_t sweep
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label
+        default: macos-latest
+      mlx_ref:
+        description: ml-explore/mlx commit to build
+        default: fc344c986
+permissions:
+  contents: read
+jobs:
+  sweep:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Runner info
+        run: |
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu
+          system_profiler SPDisplaysDataType | grep -E "Chipset|Cores|Metal" || true
+      - uses: actions/cache@v4
+        id: wheel
+        with:
+          path: dist
+          key: gemvt-${{ inputs.runner }}-${{ inputs.mlx_ref }}-${{ hashFiles('gemv-t/tune-hook.diff') }}
+      - name: Build mlx (JIT) with the tuning hook
+        if: steps.wheel.outputs.cache-hit != 'true'
+        run: |
+          git clone --filter=blob:none https://github.com/ml-explore/mlx.git mlx
+          git -C mlx checkout ${{ inputs.mlx_ref }}
+          git -C mlx apply ../gemv-t/tune-hook.diff
+          git -C mlx diff --stat
+          pip install build numpy
+          CMAKE_ARGS="-DMLX_METAL_JIT=ON" CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
+      - run: pip install numpy dist/*.whl
+      - name: Hook check
+        run: |
+          python - <<'EOF'
+          import os, mlx.core as mx
+          x = mx.random.normal((1, 2048)).astype(mx.bfloat16)
+          w = mx.random.normal((2048, 512)).astype(mx.bfloat16)
+          a = x @ w
+          os.environ["MLX_GEMV_T_CONFIG"] = "4,4,8,4,4,4"
+          b = x @ w
+          print(mx.__version__, mx.device_info(), float(mx.abs(a - b).max()))
+          EOF
+      - run: python gemv-t/sweep.py sweep.csv 2>&1 | tee sweep.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gemv-t-sweep-${{ inputs.runner }}
+          path: |
+            sweep.csv
+            sweep.txt
