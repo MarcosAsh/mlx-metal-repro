@@ -1,0 +1,40 @@
+name: recheck candidates
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  recheck:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        mlx: [release, main]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - if: runner.os == 'Linux' && matrix.mlx == 'main'
+        run: sudo apt-get update && sudo apt-get install -y libblas-dev liblapack-dev liblapacke-dev
+      - name: Install the release
+        if: matrix.mlx == 'release'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then pip install numpy "mlx[cpu]==0.32.4"; else pip install numpy mlx==0.32.4; fi
+      - name: Build mlx main
+        if: matrix.mlx == 'main'
+        run: |
+          git clone --depth 1 https://github.com/ml-explore/mlx.git mlx
+          git -C mlx log -1 --format='mlx main %H %cd'
+          pip install numpy
+          CMAKE_BUILD_PARALLEL_LEVEL=4 pip install ./mlx
+      - run: python -c "import mlx.core as mx, platform; print(mx.__version__, platform.platform(), mx.default_device())"
+      - run: python run_all.py | tee results.txt
+      - run: |
+          { echo "### ${{ matrix.os }} ${{ matrix.mlx }}"; echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.os }}-${{ matrix.mlx }}
+          path: results.txt
