@@ -4,11 +4,13 @@
 # "chained": each matmul consumes the previous output, like a decode step.
 # "streamed": independent matmuls, the GPU can overlap them.
 # Weights are distinct copies totalling WEIGHT_MB so nothing stays in cache.
-import csv, os, platform, subprocess, sys, time
+# Each number is the median over ROUNDS shuffled rounds of a best of REPS.
+import csv, os, platform, random, statistics, subprocess, sys, time
 import mlx.core as mx
 
 WEIGHT_MB = int(os.environ.get("WEIGHT_MB", 256))
-REPS = int(os.environ.get("REPS", 7))
+REPS = int(os.environ.get("REPS", 3))
+ROUNDS = int(os.environ.get("ROUNDS", 5))
 dt = mx.bfloat16
 
 # (K, N, where it shows up)
@@ -115,39 +117,55 @@ def main(out_csv):
                 return [mm(x0, w) for w in weights]
             return best_time(chained, len(weights)), best_time(streamed, len(weights))
 
-        os.environ.pop("MLX_GEMV_T_CONFIG", None)
-        oi_c, oi_s = timings(lambda x, w: x @ w.T, wts)
+        def use(cfg):
+            if cfg is None:
+                os.environ.pop("MLX_GEMV_T_CONFIG", None)
+            else:
+                os.environ["MLX_GEMV_T_CONFIG"] = ",".join(map(str, cfg))
+
         stock = stock_config(K, N)
         print(f"\nK={K} N={N} ({where}), {copies} copies, stock {label(stock)} "
               f"-> {n_tgp(stock, N)} threadgroups", flush=True)
-        print(f"  {'x @ W.T [out,in] (gemv)':34s} chained {oi_c*1e6:8.1f} us  streamed {oi_s*1e6:8.1f} us")
-        rows.append(dict(K=K, N=N, where=where, config="W.T gemv", tgps="", chained_us=oi_c * 1e6,
-                         streamed_us=oi_s * 1e6, max_err=0.0, ok=True))
-        stock_c = None
+        # (name, cfg, matmul, weights, max_err)
+        variants = [("W.T gemv", None, lambda x, w: x @ w.T, wts, 0.0)]
         for cfg in CONFIGS:
             if cfg is not None:
                 bm, bn, sm, sn, tm, tn = cfg
                 if sm * sn != 32 or 32 * bn * bm > 1024:
                     continue
-                os.environ["MLX_GEMV_T_CONFIG"] = ",".join(map(str, cfg))
-            else:
-                os.environ.pop("MLX_GEMV_T_CONFIG", None)
+            use(cfg)
             try:
-                y = x0 @ ws[0]
-                err = float(mx.abs(y.astype(mx.float32) - ref).max())
-                c, s = timings(lambda x, w: x @ w, ws)
+                err = float(mx.abs((x0 @ ws[0]).astype(mx.float32) - ref).max())
             except Exception as e:  # a config the kernel cannot build
                 print(f"  {label(cfg):34s} FAILED {type(e).__name__}: {e}"[:200], flush=True)
                 continue
+            variants.append((label(cfg), cfg, lambda x, w: x @ w, ws, err))
+        # Interleave the variants over shuffled rounds so drift does not pick the winner.
+        times = {v[0]: ([], []) for v in variants}
+        rng = random.Random(K * 100003 + N)
+        for _ in range(ROUNDS):
+            order = variants[:]
+            rng.shuffle(order)
+            for name, cfg, mm, weights, _ in order:
+                use(cfg)
+                c, s = timings(mm, weights)
+                times[name][0].append(c)
+                times[name][1].append(s)
+        use(None)
+        med = {n: (statistics.median(c), statistics.median(s)) for n, (c, s) in times.items()}
+        stock_c = med["stock"][0]
+        sc = times["stock"][0]
+        print(f"  stock spread over {ROUNDS} rounds: {(max(sc) - min(sc)) / stock_c * 100:.1f}%")
+        for name, cfg, _, _, err in variants:
+            c, s = med[name]
             ok = err <= tol
-            if cfg is None:
-                stock_c = c
-            eff = cfg or stock
-            speed = f"{stock_c / c:5.2f}x vs stock" if stock_c else ""
-            print(f"  {label(cfg):34s} chained {c*1e6:8.1f} us  streamed {s*1e6:8.1f} us  "
-                  f"tgps {n_tgp(eff, N):5d}  {speed}{'' if ok else '  WRONG err %.3g' % err}", flush=True)
-            rows.append(dict(K=K, N=N, where=where, config=label(cfg), tgps=n_tgp(eff, N),
-                             chained_us=c * 1e6, streamed_us=s * 1e6, max_err=err, ok=ok))
+            eff = stock if name in ("stock", "W.T gemv") else cfg
+            tg = "" if name == "W.T gemv" else n_tgp(eff, N)
+            print(f"  {name:34s} chained {c*1e6:8.1f} us  streamed {s*1e6:8.1f} us  "
+                  f"tgps {str(tg):>5s}  {stock_c / c:5.2f}x vs stock"
+                  f"{'' if ok else '  WRONG err %.3g' % err}", flush=True)
+            rows.append(dict(K=K, N=N, where=where, config=name, tgps=tg, chained_us=c * 1e6,
+                             streamed_us=s * 1e6, max_err=err, ok=ok))
         os.environ.pop("MLX_GEMV_T_CONFIG", None)
         del ws, wts
         mx.clear_cache()

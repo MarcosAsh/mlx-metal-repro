@@ -8,6 +8,10 @@ on:
       mlx_ref:
         description: ml-explore/mlx commit to build
         default: fc344c986
+      sweep:
+        description: Run the sweep on this runner
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -52,9 +56,14 @@ jobs:
           b = x @ w
           print(mx.__version__, mx.device_info(), float(mx.abs(a - b).max()))
           EOF
-      - run: python gemv-t/sweep.py sweep.csv 2>&1 | tee sweep.txt
       - uses: actions/upload-artifact@v4
-        if: always()
+        with:
+          name: gemv-t-wheel-${{ inputs.runner }}
+          path: dist/*.whl
+      - if: inputs.sweep
+        run: python gemv-t/sweep.py sweep.csv 2>&1 | tee sweep.txt
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.sweep
         with:
           name: gemv-t-sweep-${{ inputs.runner }}
           path: |
