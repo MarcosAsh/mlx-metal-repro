@@ -15,19 +15,19 @@ index 5637ecf73..3836c310d 100644
  // clang-format off
  instantiate_gemv_t_blocks(float32, float);
 diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
-index 3de3ffd7e..ddf16fb23 100644
+index 3de3ffd7e..e0d776d18 100644
 --- a/mlx/backend/metal/matmul.cpp
 +++ b/mlx/backend/metal/matmul.cpp
 @@ -1260,6 +1260,20 @@ void gemv_axbpy(
      // Specialized kernel for very small outputs
      tn = out_vector_len < tn ? 1 : tn;
  
-+    // A few small threadgroups leave most of the GPU idle when K is large, so
-+    // use more of them and split K over their simdgroups
++    // Fewer than 128 simdgroups leave most of the GPU idle when K is large, so
++    // use 16 or more threadgroups and split K over 8 simdgroups in each
 +    auto n_tgp = [&]() {
 +      return (out_vector_len + bn * sn * tn - 1) / (bn * sn * tn);
 +    };
-+    if (tn == 4 && (n_tgp() < 8 || bn < 8)) {
++    if (tn == 4 && n_tgp() * bn < 128) {
 +      sm = 8;
 +      sn = 4;
 +      while (bn > 2 && n_tgp() < 16) {

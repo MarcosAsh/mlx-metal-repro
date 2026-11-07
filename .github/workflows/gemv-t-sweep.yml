@@ -8,6 +8,9 @@ on:
       mlx_ref:
         description: ml-explore/mlx commit to build
         default: fc344c986
+      patch:
+        description: Diff to apply to mlx
+        default: gemv-t/tune-hook.diff
       sweep:
         description: Run the sweep on this runner
         type: boolean
@@ -43,13 +46,13 @@ jobs:
         id: wheel
         with:
           path: dist
-          key: gemvt-${{ inputs.runner }}-${{ inputs.mlx_ref }}-${{ hashFiles('gemv-t/tune-hook.diff') }}
-      - name: Build mlx (JIT) with the tuning hook
+          key: gemvt-${{ inputs.runner }}-${{ inputs.mlx_ref }}-${{ hashFiles(inputs.patch) }}
+      - name: Build mlx (JIT) with the patch
         if: steps.wheel.outputs.cache-hit != 'true'
         run: |
           git clone --filter=blob:none https://github.com/ml-explore/mlx.git mlx
           git -C mlx checkout ${{ inputs.mlx_ref }}
-          git -C mlx apply ../gemv-t/tune-hook.diff
+          git -C mlx apply ../${{ inputs.patch }}
           git -C mlx diff --stat
           pip install build numpy
           CMAKE_ARGS="-DMLX_METAL_JIT=ON" CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
