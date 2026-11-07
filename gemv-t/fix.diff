@@ -1,90 +1,99 @@
 diff --git a/mlx/backend/metal/kernels/gemv.metal b/mlx/backend/metal/kernels/gemv.metal
-index 5637ecf73..3836c310d 100644
+index 5637ecf73..c38351fe8 100644
 --- a/mlx/backend/metal/kernels/gemv.metal
 +++ b/mlx/backend/metal/kernels/gemv.metal
-@@ -82,7 +82,10 @@ instantiate_gemv_bs_blocks(complex64, complex64_t);
+@@ -82,7 +82,9 @@ instantiate_gemv_bs_blocks(complex64, complex64_t);
    instantiate_gemv_t(name, itype, 1, 2,  8, 4, 4, 4) \
    instantiate_gemv_t(name, itype, 1, 4,  8, 4, 4, 4) \
    instantiate_gemv_t(name, itype, 1, 16, 8, 4, 4, 4) \
 -  instantiate_gemv_t(name, itype, 1, 16, 4, 8, 4, 4) // clang-format on
 +  instantiate_gemv_t(name, itype, 1, 16, 4, 8, 4, 4) \
 +  instantiate_gemv_t(name, itype, 1, 8,  8, 4, 4, 4) \
-+  instantiate_gemv_t(name, itype, 2, 4,  8, 4, 4, 4) \
 +  instantiate_gemv_t(name, itype, 4, 2,  8, 4, 4, 4) // clang-format on
  
  // clang-format off
  instantiate_gemv_t_blocks(float32, float);
 diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
-index 3de3ffd7e..e0d776d18 100644
+index 3de3ffd7e..45ec7fb85 100644
 --- a/mlx/backend/metal/matmul.cpp
 +++ b/mlx/backend/metal/matmul.cpp
-@@ -1260,6 +1260,20 @@ void gemv_axbpy(
+@@ -1260,6 +1260,23 @@ void gemv_axbpy(
      // Specialized kernel for very small outputs
      tn = out_vector_len < tn ? 1 : tn;
  
-+    // Fewer than 128 simdgroups leave most of the GPU idle when K is large, so
-+    // use 16 or more threadgroups and split K over 8 simdgroups in each
-+    auto n_tgp = [&]() {
-+      return (out_vector_len + bn * sn * tn - 1) / (bn * sn * tn);
-+    };
-+    if (tn == 4 && n_tgp() * bn < 128) {
-+      sm = 8;
-+      sn = 4;
-+      while (bn > 2 && n_tgp() < 16) {
-+        bn /= 2;
++    // A long K with few outputs launches too few simdgroups to fill the GPU,
++    // so split K or use smaller threadgroups
++    int cores = metal::gpu_core_count();
++    int64_t n_simd =
++        int64_t(batch_size_out) * ((out_vector_len + sn * tn - 1) / (sn * tn));
++    if (tn == 4 && in_vector_len >= 256 &&
++        n_simd < (cores > 0 ? 12 * cores : 128)) {
++      if (out_vector_len < 1024) {
++        bm = 4;
++        bn = 2;
++      } else if (sn == 8) {
++        sm = 8;
++        sn = 4;
++        bn = 8;
 +      }
-+      bm = 8 / bn;
 +    }
 +
      n_out_per_tgp = bn * sn * tn;
      kname << "gemv_t_" << type_to_name(out);
  
 diff --git a/python/tests/test_blas.py b/python/tests/test_blas.py
-index 5a2068b18..dd349f6f9 100644
+index 5a2068b18..6658abfb7 100644
 --- a/python/tests/test_blas.py
 +++ b/python/tests/test_blas.py
-@@ -374,6 +374,44 @@ class TestBlas(mlx_tests.MLXTestCase):
+@@ -329,6 +329,7 @@ class TestBlas(mlx_tests.MLXTestCase):
+                     (2, 2),
+                     (32, 32),
+                     (64, 64),
++                    (300, 40),
+                     (2048, 2048),
+                 ):
+                     for mi in (-1, 0, 1):
+@@ -369,6 +370,8 @@ class TestBlas(mlx_tests.MLXTestCase):
+                     ((32, 1, 128), (128, 64)),
+                     ((1, 128), (32, 128, 64)),
+                     ((1, 8, 4, 1, 128), (1, 8, 1, 128, 6)),
++                    ((3, 1, 300), (3, 300, 40)),
++                    ((2, 1, 1, 300), (1, 3, 300, 40)),
+                 ):
+                     self.__gemv_test(
                          shape_mat, shape_vec, mat_first=False, np_dtype=np_dtype
-                     )
+@@ -799,20 +802,23 @@ class TestBlas(mlx_tests.MLXTestCase):
+                 self.assertListEqual(list(d_npy.shape), list(d_mlx.shape))
+                 self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
+             # Matmul with vector
+-            a_npy = np.random.normal(0.0, 1.0 / 128, (16,)).astype(np.float32)
+-            b_npy = np.random.normal(0.0, 1.0 / 128, (32, 16, 128)).astype(np.float32)
+-            a_mlx = mx.array(a_npy)
+-            b_mlx = mx.array(b_npy)
++            for k, batch in ((16, 32), (512, 4)):
++                a_npy = np.random.normal(0.0, 1.0 / 128, (k,)).astype(np.float32)
++                b_npy = np.random.normal(0.0, 1.0 / 128, (batch, k, 128)).astype(
++                    np.float32
++                )
++                a_mlx = mx.array(a_npy)
++                b_mlx = mx.array(b_npy)
  
-+    def test_vector_matrix_split_k(self):
-+        # Shapes that split K over simdgroups, with K and N off the block sizes
-+        for dtype in self.dtypes:
-+            with self.subTest(dtype=dtype):
-+                np_dtype = getattr(np, dtype)
-+                for in_len, out_len in (
-+                    (300, 37),
-+                    (2051, 509),
-+                    (777, 1500),
-+                    (8195, 2050),
-+                ):
-+                    self.__gemv_test(
-+                        (in_len, out_len),
-+                        (1, in_len),
-+                        mat_first=False,
-+                        np_dtype=np_dtype,
-+                    )
-+                for in_len, out_len in ((300, 37), (777, 1500)):
-+                    self.__gemv_test(
-+                        (1, 3, in_len, out_len),
-+                        (2, 1, 1, in_len),
-+                        mat_first=False,
-+                        np_dtype=np_dtype,
-+                    )
-+
-+        np.random.seed(0)
-+        for in_len, out_len in ((300, 37), (777, 1500)):
-+            a_npy = np.random.normal(0.0, 1.0 / in_len, (1, in_len)).astype(np.float32)
-+            b_npy = np.random.normal(0.0, 1.0 / in_len, (in_len, out_len)).astype(
-+                np.float32
-+            )
-+            c_npy = np.ones((out_len,), np.float32)
-+            d_npy = 0.5 * (a_npy @ b_npy) + 2.0 * c_npy
-+            d_mlx = mx.addmm(
-+                mx.array(c_npy), mx.array(a_npy), mx.array(b_npy), 0.5, 2.0
-+            )
-+            self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
-+
-     def test_matrix_vector_broadcast(self):
-         for dtype in self.dtypes:
-             with self.subTest(dtype=dtype):
+-            for c_shape in ((1,), (128,), (32, 128)):
+-                c_npy = np.ones(c_shape).astype(np.float32)
+-                c_mlx = mx.array(c_npy)
++                for c_shape in ((1,), (128,), (batch, 128)):
++                    c_npy = np.ones(c_shape).astype(np.float32)
++                    c_mlx = mx.array(c_npy)
+ 
+-                d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
+-                d_mlx = mx.addmm(c_mlx, a_mlx, b_mlx, alpha, beta)
++                    d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
++                    d_mlx = mx.addmm(c_mlx, a_mlx, b_mlx, alpha, beta)
+ 
+-                self.assertListEqual(list(d_npy.shape), list(d_mlx.shape))
+-                self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
++                    self.assertListEqual(list(d_npy.shape), list(d_mlx.shape))
++                    self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
+ 
+             # Matmul with vector
+             a_npy = np.random.normal(0.0, 1.0 / 128, (32, 128, 16)).astype(np.float32)

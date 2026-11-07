@@ -59,19 +59,19 @@ jobs:
         with:
           name: wheel-${{ matrix.variant }}
           path: dist/*.whl
-      - name: New test
+      - name: Tests that cover the new configs
         if: ${{ !matrix.fault }}
         working-directory: mlx/python/tests
         env:
           MLX_ENABLE_TF32: "0"
-        run: python -m unittest -v test_blas.TestBlas.test_vector_matrix_split_k
-      - name: New test catches the broken reduction
+        run: python -m unittest -v test_blas.TestBlas.test_matrix_vector test_blas.TestBlas.test_matrix_vector_batched test_blas.TestBlas.test_addmm
+      - name: Those tests catch the broken reduction
         if: matrix.fault
         working-directory: mlx/python/tests
         env:
           MLX_ENABLE_TF32: "0"
         run: |
-          if python -m unittest test_blas.TestBlas.test_vector_matrix_split_k > out.txt 2>&1; then
+          if python -m unittest test_blas.TestBlas.test_matrix_vector test_blas.TestBlas.test_matrix_vector_batched test_blas.TestBlas.test_addmm > out.txt 2>&1; then
             tail -20 out.txt; echo "fault was not caught"; exit 1
           fi
           tail -20 out.txt; echo "fault caught"
