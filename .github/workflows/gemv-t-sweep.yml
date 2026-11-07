@@ -12,6 +12,9 @@ on:
         description: Run the sweep on this runner
         type: boolean
         default: true
+      configs:
+        description: Optional "bm,bn,sm,sn,tm,tn;..." to sweep instead of the full list
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -61,6 +64,8 @@ jobs:
           name: gemv-t-wheel-${{ inputs.runner }}
           path: dist/*.whl
       - if: inputs.sweep
+        env:
+          SWEEP_CONFIGS: ${{ inputs.configs }}
         run: python gemv-t/sweep.py sweep.csv 2>&1 | tee sweep.txt
       - uses: actions/upload-artifact@v4
         if: always() && inputs.sweep
