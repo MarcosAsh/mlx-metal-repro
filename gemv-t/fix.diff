@@ -1,0 +1,90 @@
+diff --git a/mlx/backend/metal/kernels/gemv.metal b/mlx/backend/metal/kernels/gemv.metal
+index 5637ecf73..3836c310d 100644
+--- a/mlx/backend/metal/kernels/gemv.metal
++++ b/mlx/backend/metal/kernels/gemv.metal
+@@ -82,7 +82,10 @@ instantiate_gemv_bs_blocks(complex64, complex64_t);
+   instantiate_gemv_t(name, itype, 1, 2,  8, 4, 4, 4) \
+   instantiate_gemv_t(name, itype, 1, 4,  8, 4, 4, 4) \
+   instantiate_gemv_t(name, itype, 1, 16, 8, 4, 4, 4) \
+-  instantiate_gemv_t(name, itype, 1, 16, 4, 8, 4, 4) // clang-format on
++  instantiate_gemv_t(name, itype, 1, 16, 4, 8, 4, 4) \
++  instantiate_gemv_t(name, itype, 1, 8,  8, 4, 4, 4) \
++  instantiate_gemv_t(name, itype, 2, 4,  8, 4, 4, 4) \
++  instantiate_gemv_t(name, itype, 4, 2,  8, 4, 4, 4) // clang-format on
+ 
+ // clang-format off
+ instantiate_gemv_t_blocks(float32, float);
+diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
+index 3de3ffd7e..ddf16fb23 100644
+--- a/mlx/backend/metal/matmul.cpp
++++ b/mlx/backend/metal/matmul.cpp
+@@ -1260,6 +1260,20 @@ void gemv_axbpy(
+     // Specialized kernel for very small outputs
+     tn = out_vector_len < tn ? 1 : tn;
+ 
++    // A few small threadgroups leave most of the GPU idle when K is large, so
++    // use more of them and split K over their simdgroups
++    auto n_tgp = [&]() {
++      return (out_vector_len + bn * sn * tn - 1) / (bn * sn * tn);
++    };
++    if (tn == 4 && (n_tgp() < 8 || bn < 8)) {
++      sm = 8;
++      sn = 4;
++      while (bn > 2 && n_tgp() < 16) {
++        bn /= 2;
++      }
++      bm = 8 / bn;
++    }
++
+     n_out_per_tgp = bn * sn * tn;
+     kname << "gemv_t_" << type_to_name(out);
+ 
+diff --git a/python/tests/test_blas.py b/python/tests/test_blas.py
+index 5a2068b18..dd349f6f9 100644
+--- a/python/tests/test_blas.py
++++ b/python/tests/test_blas.py
+@@ -374,6 +374,44 @@ class TestBlas(mlx_tests.MLXTestCase):
+                         shape_mat, shape_vec, mat_first=False, np_dtype=np_dtype
+                     )
+ 
++    def test_vector_matrix_split_k(self):
++        # Shapes that split K over simdgroups, with K and N off the block sizes
++        for dtype in self.dtypes:
++            with self.subTest(dtype=dtype):
++                np_dtype = getattr(np, dtype)
++                for in_len, out_len in (
++                    (300, 37),
++                    (2051, 509),
++                    (777, 1500),
++                    (8195, 2050),
++                ):
++                    self.__gemv_test(
++                        (in_len, out_len),
++                        (1, in_len),
++                        mat_first=False,
++                        np_dtype=np_dtype,
++                    )
++                for in_len, out_len in ((300, 37), (777, 1500)):
++                    self.__gemv_test(
++                        (1, 3, in_len, out_len),
++                        (2, 1, 1, in_len),
++                        mat_first=False,
++                        np_dtype=np_dtype,
++                    )
++
++        np.random.seed(0)
++        for in_len, out_len in ((300, 37), (777, 1500)):
++            a_npy = np.random.normal(0.0, 1.0 / in_len, (1, in_len)).astype(np.float32)
++            b_npy = np.random.normal(0.0, 1.0 / in_len, (in_len, out_len)).astype(
++                np.float32
++            )
++            c_npy = np.ones((out_len,), np.float32)
++            d_npy = 0.5 * (a_npy @ b_npy) + 2.0 * c_npy
++            d_mlx = mx.addmm(
++                mx.array(c_npy), mx.array(a_npy), mx.array(b_npy), 0.5, 2.0
++            )
++            self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
++
+     def test_matrix_vector_broadcast(self):
+         for dtype in self.dtypes:
+             with self.subTest(dtype=dtype):

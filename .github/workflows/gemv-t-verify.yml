@@ -1,0 +1,82 @@
+name: gemv_t verify
+on:
+  workflow_dispatch:
+    inputs:
+      mlx_ref:
+        description: ml-explore/mlx commit to build
+        default: fc344c986
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Prebuilt kernels, so the new instantiations are compiled and found.
+          - variant: patched-full
+            jit: "OFF"
+            patch: true
+          # The new test on main, it should pass there too.
+          - variant: stock-jit
+            jit: "ON"
+            patch: false
+          - variant: patched-jit
+            jit: "ON"
+            patch: true
+          # Split-K reduction switched off, the new test must catch it.
+          - variant: fault-jit
+            jit: "ON"
+            patch: true
+            fault: true
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          git clone --filter=blob:none https://github.com/ml-explore/mlx.git mlx
+          git -C mlx checkout ${{ inputs.mlx_ref }}
+      - if: matrix.patch
+        run: git -C mlx apply ../gemv-t/fix.diff
+      - if: matrix.fault
+        run: |
+          sed -i '' 's/needs_tgp_reduction = BM > 1;/needs_tgp_reduction = false;/' mlx/mlx/backend/metal/kernels/gemv.h
+          grep -n "needs_tgp_reduction =" mlx/mlx/backend/metal/kernels/gemv.h
+      - run: git -C mlx diff --stat
+      - run: |
+          pip install build numpy
+          CMAKE_ARGS="-DMLX_METAL_JIT=${{ matrix.jit }}" CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
+          pip install dist/*.whl
+      - uses: actions/upload-artifact@v4
+        if: matrix.variant == 'stock-jit' || matrix.variant == 'patched-jit'
+        with:
+          name: wheel-${{ matrix.variant }}
+          path: dist/*.whl
+      - name: New test
+        if: ${{ !matrix.fault }}
+        working-directory: mlx/python/tests
+        env:
+          MLX_ENABLE_TF32: "0"
+        run: python -m unittest -v test_blas.TestBlas.test_vector_matrix_split_k
+      - name: New test catches the broken reduction
+        if: matrix.fault
+        working-directory: mlx/python/tests
+        env:
+          MLX_ENABLE_TF32: "0"
+        run: |
+          if python -m unittest test_blas.TestBlas.test_vector_matrix_split_k > out.txt 2>&1; then
+            tail -20 out.txt; echo "fault was not caught"; exit 1
+          fi
+          tail -20 out.txt; echo "fault caught"
+      - name: Full test_blas
+        if: matrix.variant == 'patched-full' || matrix.variant == 'stock-jit'
+        working-directory: mlx/python/tests
+        env:
+          MLX_ENABLE_TF32: "0"
+        shell: bash
+        run: python -m unittest test_blas 2>&1 | tail -30
