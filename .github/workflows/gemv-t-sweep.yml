@@ -15,6 +15,12 @@ on:
       configs:
         description: Optional "bm,bn,sm,sn,tm,tn;..." to sweep instead of the full list
         default: ""
+      shapes:
+        description: Optional "K,N;..." to sweep instead of the full list
+        default: ""
+      rounds:
+        description: Shuffled rounds per shape
+        default: "5"
 permissions:
   contents: read
 jobs:
@@ -66,6 +72,8 @@ jobs:
       - if: inputs.sweep
         env:
           SWEEP_CONFIGS: ${{ inputs.configs }}
+          SWEEP_SHAPES: ${{ inputs.shapes }}
+          ROUNDS: ${{ inputs.rounds }}
         run: python gemv-t/sweep.py sweep.csv 2>&1 | tee sweep.txt
       - uses: actions/upload-artifact@v4
         if: always() && inputs.sweep

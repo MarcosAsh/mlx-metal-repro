@@ -56,6 +56,11 @@ CONFIGS = [
 if os.environ.get("SWEEP_CONFIGS"):
     CONFIGS = [None] + [tuple(map(int, c.split(","))) for c in os.environ["SWEEP_CONFIGS"].split(";")]
 
+# SWEEP_SHAPES="14336,4096;8192,2048" limits the sweep to these (K, N).
+if os.environ.get("SWEEP_SHAPES"):
+    keep = {tuple(map(int, x.split(","))) for x in os.environ["SWEEP_SHAPES"].split(";")}
+    SHAPES = [s for s in SHAPES if s[:2] in keep]
+
 
 def stock_config(K, N):
     # Mirrors gemv_axbpy's transpose_mat branch, for labelling only.
