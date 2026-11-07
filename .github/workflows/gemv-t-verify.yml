@@ -43,6 +43,8 @@ jobs:
           git -C mlx checkout ${{ inputs.mlx_ref }}
       - if: matrix.patch
         run: git -C mlx apply ../gemv-t/fix.diff
+      - if: ${{ !matrix.patch }}
+        run: git -C mlx apply --include='python/tests/*' ../gemv-t/fix.diff
       - if: matrix.fault
         run: |
           sed -i '' 's/needs_tgp_reduction = BM > 1;/needs_tgp_reduction = false;/' mlx/mlx/backend/metal/kernels/gemv.h
