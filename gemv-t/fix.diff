@@ -42,7 +42,7 @@ index 3de3ffd7e..45ec7fb85 100644
      kname << "gemv_t_" << type_to_name(out);
  
 diff --git a/python/tests/test_blas.py b/python/tests/test_blas.py
-index 5a2068b18..6658abfb7 100644
+index 5a2068b18..801342075 100644
 --- a/python/tests/test_blas.py
 +++ b/python/tests/test_blas.py
 @@ -329,6 +329,7 @@ class TestBlas(mlx_tests.MLXTestCase):
@@ -62,38 +62,24 @@ index 5a2068b18..6658abfb7 100644
                  ):
                      self.__gemv_test(
                          shape_mat, shape_vec, mat_first=False, np_dtype=np_dtype
-@@ -799,20 +802,23 @@ class TestBlas(mlx_tests.MLXTestCase):
+@@ -814,6 +817,20 @@ class TestBlas(mlx_tests.MLXTestCase):
                  self.assertListEqual(list(d_npy.shape), list(d_mlx.shape))
                  self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
-             # Matmul with vector
--            a_npy = np.random.normal(0.0, 1.0 / 128, (16,)).astype(np.float32)
--            b_npy = np.random.normal(0.0, 1.0 / 128, (32, 16, 128)).astype(np.float32)
--            a_mlx = mx.array(a_npy)
--            b_mlx = mx.array(b_npy)
-+            for k, batch in ((16, 32), (512, 4)):
-+                a_npy = np.random.normal(0.0, 1.0 / 128, (k,)).astype(np.float32)
-+                b_npy = np.random.normal(0.0, 1.0 / 128, (batch, k, 128)).astype(
-+                    np.float32
+ 
++            # Matmul with vector and a K that splits, on a local generator
++            # since later tests depend on the global numpy state
++            rng = np.random.default_rng(0)
++            a_npy = rng.normal(0.0, 1.0 / 128, (512,)).astype(np.float32)
++            b_npy = rng.normal(0.0, 1.0 / 128, (4, 512, 128)).astype(np.float32)
++
++            for c_shape in ((1,), (128,), (4, 128)):
++                c_npy = np.ones(c_shape).astype(np.float32)
++                d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
++                d_mlx = mx.addmm(
++                    mx.array(c_npy), mx.array(a_npy), mx.array(b_npy), alpha, beta
 +                )
-+                a_mlx = mx.array(a_npy)
-+                b_mlx = mx.array(b_npy)
- 
--            for c_shape in ((1,), (128,), (32, 128)):
--                c_npy = np.ones(c_shape).astype(np.float32)
--                c_mlx = mx.array(c_npy)
-+                for c_shape in ((1,), (128,), (batch, 128)):
-+                    c_npy = np.ones(c_shape).astype(np.float32)
-+                    c_mlx = mx.array(c_npy)
- 
--                d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
--                d_mlx = mx.addmm(c_mlx, a_mlx, b_mlx, alpha, beta)
-+                    d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
-+                    d_mlx = mx.addmm(c_mlx, a_mlx, b_mlx, alpha, beta)
- 
--                self.assertListEqual(list(d_npy.shape), list(d_mlx.shape))
--                self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
-+                    self.assertListEqual(list(d_npy.shape), list(d_mlx.shape))
-+                    self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
- 
++                self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
++
              # Matmul with vector
              a_npy = np.random.normal(0.0, 1.0 / 128, (32, 128, 16)).astype(np.float32)
+             b_npy = np.random.normal(0.0, 1.0 / 128, (16,)).astype(np.float32)
