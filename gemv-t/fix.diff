@@ -14,30 +14,49 @@ index 5637ecf73..c38351fe8 100644
  // clang-format off
  instantiate_gemv_t_blocks(float32, float);
 diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
-index 3de3ffd7e..45ec7fb85 100644
+index 3de3ffd7e..1dc81020f 100644
 --- a/mlx/backend/metal/matmul.cpp
 +++ b/mlx/backend/metal/matmul.cpp
-@@ -1260,6 +1260,23 @@ void gemv_axbpy(
-     // Specialized kernel for very small outputs
-     tn = out_vector_len < tn ? 1 : tn;
+@@ -1241,7 +1241,17 @@ void gemv_axbpy(
+   std::ostringstream kname;
  
+   if (transpose_mat) {
+-    if (in_vector_len >= 8192 && out_vector_len >= 2048) {
++    // Specialized kernel for very small outputs
++    tn = out_vector_len < tn ? 1 : tn;
++
 +    // A long K with few outputs launches too few simdgroups to fill the GPU,
 +    // so split K or use smaller threadgroups
-+    int cores = metal::gpu_core_count();
++    bool wide = in_vector_len >= 8192 && out_vector_len >= 2048;
 +    int64_t n_simd =
-+        int64_t(batch_size_out) * ((out_vector_len + sn * tn - 1) / (sn * tn));
-+    if (tn == 4 && in_vector_len >= 256 &&
-+        n_simd < (cores > 0 ? 12 * cores : 128)) {
-+      if (out_vector_len < 1024) {
-+        bm = 4;
-+        bn = 2;
-+      } else if (sn == 8) {
-+        sm = 8;
-+        sn = 4;
-+        bn = 8;
-+      }
-+    }
++        int64_t(batch_size_out) * ceildiv(out_vector_len, (wide ? 8 : 4) * tn);
++    bool few_simd = tn == 4 && in_vector_len >= 256 && n_simd < 128;
 +
++    if (wide && !few_simd) {
+       sm = 4;
+       sn = 8;
+     } else {
+@@ -1249,7 +1259,12 @@ void gemv_axbpy(
+       sn = 4;
+     }
+ 
+-    if (out_vector_len >= 2048) {
++    if (few_simd && out_vector_len < 1024) {
++      bm = 4;
++      bn = 2;
++    } else if (few_simd && wide) {
++      bn = 8;
++    } else if (out_vector_len >= 2048) {
+       bn = 16;
+     } else if (out_vector_len >= 512) {
+       bn = 4;
+@@ -1257,9 +1272,6 @@ void gemv_axbpy(
+       bn = 2;
+     }
+ 
+-    // Specialized kernel for very small outputs
+-    tn = out_vector_len < tn ? 1 : tn;
+-
      n_out_per_tgp = bn * sn * tn;
      kname << "gemv_t_" << type_to_name(out);
  
