@@ -14,7 +14,7 @@ index 5637ecf73..c38351fe8 100644
  // clang-format off
  instantiate_gemv_t_blocks(float32, float);
 diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
-index 3de3ffd7e..1dc81020f 100644
+index 3de3ffd7e..0a7a06558 100644
 --- a/mlx/backend/metal/matmul.cpp
 +++ b/mlx/backend/metal/matmul.cpp
 @@ -1241,7 +1241,17 @@ void gemv_axbpy(
@@ -27,12 +27,12 @@ index 3de3ffd7e..1dc81020f 100644
 +
 +    // A long K with few outputs launches too few simdgroups to fill the GPU,
 +    // so split K or use smaller threadgroups
-+    bool wide = in_vector_len >= 8192 && out_vector_len >= 2048;
-+    int64_t n_simd =
-+        int64_t(batch_size_out) * ceildiv(out_vector_len, (wide ? 8 : 4) * tn);
-+    bool few_simd = tn == 4 && in_vector_len >= 256 && n_simd < 128;
++    bool large_mat = in_vector_len >= 8192 && out_vector_len >= 2048;
++    size_t n_simdgroups =
++        batch_size_out * ceildiv(out_vector_len, (large_mat ? 8 : 4) * tn);
++    bool few_simdgroups = tn == 4 && in_vector_len >= 256 && n_simdgroups < 128;
 +
-+    if (wide && !few_simd) {
++    if (large_mat && !few_simdgroups) {
        sm = 4;
        sn = 8;
      } else {
@@ -41,10 +41,10 @@ index 3de3ffd7e..1dc81020f 100644
      }
  
 -    if (out_vector_len >= 2048) {
-+    if (few_simd && out_vector_len < 1024) {
++    if (few_simdgroups && out_vector_len < 1024) {
 +      bm = 4;
 +      bn = 2;
-+    } else if (few_simd && wide) {
++    } else if (few_simdgroups && large_mat) {
 +      bn = 8;
 +    } else if (out_vector_len >= 2048) {
        bn = 16;
@@ -61,7 +61,7 @@ index 3de3ffd7e..1dc81020f 100644
      kname << "gemv_t_" << type_to_name(out);
  
 diff --git a/python/tests/test_blas.py b/python/tests/test_blas.py
-index 5a2068b18..801342075 100644
+index 5a2068b18..6d2047536 100644
 --- a/python/tests/test_blas.py
 +++ b/python/tests/test_blas.py
 @@ -329,6 +329,7 @@ class TestBlas(mlx_tests.MLXTestCase):
@@ -81,23 +81,24 @@ index 5a2068b18..801342075 100644
                  ):
                      self.__gemv_test(
                          shape_mat, shape_vec, mat_first=False, np_dtype=np_dtype
-@@ -814,6 +817,20 @@ class TestBlas(mlx_tests.MLXTestCase):
+@@ -814,6 +817,21 @@ class TestBlas(mlx_tests.MLXTestCase):
                  self.assertListEqual(list(d_npy.shape), list(d_mlx.shape))
                  self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
  
-+            # Matmul with vector and a K that splits, on a local generator
-+            # since later tests depend on the global numpy state
++            # Matmul with vector and a long K, on a local generator to keep
++            # the global numpy state for later tests
 +            rng = np.random.default_rng(0)
-+            a_npy = rng.normal(0.0, 1.0 / 128, (512,)).astype(np.float32)
-+            b_npy = rng.normal(0.0, 1.0 / 128, (4, 512, 128)).astype(np.float32)
++            for k, n, batch in ((512, 128, (4,)), (8192, 2048, ())):
++                a_npy = rng.normal(0.0, 1.0 / 128, (k,)).astype(np.float32)
++                b_npy = rng.normal(0.0, 1.0 / 128, batch + (k, n)).astype(np.float32)
 +
-+            for c_shape in ((1,), (128,), (4, 128)):
-+                c_npy = np.ones(c_shape).astype(np.float32)
-+                d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
-+                d_mlx = mx.addmm(
-+                    mx.array(c_npy), mx.array(a_npy), mx.array(b_npy), alpha, beta
-+                )
-+                self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
++                for c_shape in {(1,), (n,), batch + (n,)}:
++                    c_npy = np.ones(c_shape).astype(np.float32)
++                    d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
++                    d_mlx = mx.addmm(
++                        mx.array(c_npy), mx.array(a_npy), mx.array(b_npy), alpha, beta
++                    )
++                    self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
 +
              # Matmul with vector
              a_npy = np.random.normal(0.0, 1.0 / 128, (32, 128, 16)).astype(np.float32)
