@@ -61,7 +61,7 @@ index 3de3ffd7e..0a7a06558 100644
      kname << "gemv_t_" << type_to_name(out);
  
 diff --git a/python/tests/test_blas.py b/python/tests/test_blas.py
-index 5a2068b18..6d2047536 100644
+index 5a2068b18..b0ca809df 100644
 --- a/python/tests/test_blas.py
 +++ b/python/tests/test_blas.py
 @@ -329,6 +329,7 @@ class TestBlas(mlx_tests.MLXTestCase):
@@ -92,7 +92,7 @@ index 5a2068b18..6d2047536 100644
 +                a_npy = rng.normal(0.0, 1.0 / 128, (k,)).astype(np.float32)
 +                b_npy = rng.normal(0.0, 1.0 / 128, batch + (k, n)).astype(np.float32)
 +
-+                for c_shape in {(1,), (n,), batch + (n,)}:
++                for c_shape in ((1,), (n,), batch + (n,)):
 +                    c_npy = np.ones(c_shape).astype(np.float32)
 +                    d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
 +                    d_mlx = mx.addmm(
