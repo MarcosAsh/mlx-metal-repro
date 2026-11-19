@@ -1,0 +1,53 @@
+name: reshape flags
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        patched: [false, true]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libblas-dev liblapack-dev liblapacke-dev
+      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 14dc9c673
+      - name: Apply the new tests only
+        if: ${{ !matrix.patched }}
+        run: git -C mlx apply --include='python/tests/*' --include='tests/*' ../reshape-flags.diff
+      - name: Apply the full diff
+        if: matrix.patched
+        run: git -C mlx apply ../reshape-flags.diff
+      - run: git -C mlx diff --stat
+      - run: pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip install ./mlx
+      - run: python -c "import mlx.core as mx; print(mx.__version__, mx.default_device())"
+      - run: python minimal.py
+        continue-on-error: true
+      - run: python view_check.py
+        continue-on-error: true
+      - name: New Python test
+        run: python -m unittest -v test_conv.TestConv.test_conv_3D_output_reshape_transpose
+        working-directory: mlx/python/tests
+        continue-on-error: true
+      - name: Build the C++ tests
+        run: |
+          cmake -S mlx -B cbuild -DMLX_BUILD_PYTHON_BINDINGS=OFF -DMLX_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build cbuild --target tests -j 4
+      - name: C++ reshape and view cases
+        run: ./cbuild/tests/tests -tc="test reshape,test view"
+        continue-on-error: true
+      - name: Full C++ suite
+        run: ./cbuild/tests/tests 2>&1 | tail -30
+        continue-on-error: true
+      - name: Full Python suite
+        run: python -m unittest discover -s . 2>&1 | tail -60
+        working-directory: mlx/python/tests
+        continue-on-error: true
