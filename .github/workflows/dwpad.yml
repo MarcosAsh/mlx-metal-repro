@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [main, fix, kernel]
+        variant: [main, fix]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,16 +16,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout c69303b00
+      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout b835fb313
       - name: Apply the new test only
         if: matrix.variant == 'main'
         run: git -C mlx apply --include='python/tests/*' ../conv1d-depthwise-pad.diff
       - name: Apply the fix
         if: matrix.variant == 'fix'
         run: git -C mlx apply ../conv1d-depthwise-pad.diff
-      - name: Apply the kernel side alternative
-        if: matrix.variant == 'kernel'
-        run: git -C mlx apply ../conv1d-depthwise-pad-kernel-alt.diff
       - run: git -C mlx diff --stat && git -C mlx rev-parse HEAD
       - run: pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
       - run: pip install dist/*.whl
@@ -38,6 +35,8 @@ jobs:
         continue-on-error: true
       - run: python sweep_metal_conv1d_pad.py
         continue-on-error: true
+      - run: python siblings.py
+        continue-on-error: true
       - name: New test
         run: python -m unittest -v test_conv.TestConv.test_conv1d_depthwise_end_padding
         working-directory: mlx/python/tests
@@ -45,8 +44,6 @@ jobs:
       - name: Full test_conv
         run: python -m unittest -v test_conv 2>&1 | tail -60
         working-directory: mlx/python/tests
-      - run: python bench_dwconv1d.py
-      - run: python bench_dwconv1d.py
       - name: Full python suite
         if: matrix.variant != 'main'
         run: python -m unittest discover -s . 2>&1 | tail -60

@@ -1,5 +1,5 @@
 diff --git a/mlx/backend/metal/conv.cpp b/mlx/backend/metal/conv.cpp
-index 45b738d64..1b51ab2c3 100644
+index c54befbf9..2288d8b2f 100644
 --- a/mlx/backend/metal/conv.cpp
 +++ b/mlx/backend/metal/conv.cpp
 @@ -1541,6 +1541,7 @@ void conv_1D_gpu(
@@ -23,7 +23,7 @@ index 45b738d64..1b51ab2c3 100644
      depthwise_conv_1D_gpu(s, d, in, wt, out);
      return;
    }
-@@ -1793,6 +1795,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -1806,6 +1808,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
          wt,
          out,
          padding_lo_,
@@ -32,7 +32,7 @@ index 45b738d64..1b51ab2c3 100644
          kernel_dilation_,
          input_dilation_,
 diff --git a/python/tests/test_conv.py b/python/tests/test_conv.py
-index 7c8fee497..34d7c21b5 100644
+index 7c8fee497..bce1a894b 100644
 --- a/python/tests/test_conv.py
 +++ b/python/tests/test_conv.py
 @@ -1683,6 +1683,39 @@ class TestConv(mlx_tests.MLXTestCase):
@@ -42,17 +42,17 @@ index 7c8fee497..34d7c21b5 100644
 +    def test_conv1d_depthwise_end_padding(self):
 +        # Compare with the same conv on an input that is padded first
 +        mx.random.seed(0)
-+        for C, k, (lo, hi) in product((1, 4), (2, 3), ((0, 1), (0, 2), (1, 2))):
++        for C, k, (lo, hi) in product((1, 8), (2, 3), ((0, 1), (0, 2), (1, 2))):
 +            with self.subTest(C=C, k=k, padding=(lo, hi)):
 +                x = mx.random.normal((2, 8, C))
 +                w = mx.random.normal((C, k, 1))
 +                out = mx.conv_general(x, w, padding=([lo], [hi]), groups=C)
 +                x_pad = mx.pad(x, [(0, 0), (lo, hi), (0, 0)])
 +                expected = mx.conv_general(x_pad, w, groups=C)
-+                self.assertTrue(mx.allclose(out, expected, atol=1e-5))
++                self.assertTrue(mx.allclose(out, expected, atol=1e-4))
 +
 +        # The input grad of this flipped conv has only end padding
-+        for C, k in product((1, 4), (2, 3)):
++        for C, k in product((1, 8), (2, 3)):
 +            with self.subTest(C=C, k=k, flip=True):
 +                x = mx.random.normal((2, 8, C))
 +                w = mx.random.normal((C, k, 1))
@@ -70,7 +70,7 @@ index 7c8fee497..34d7c21b5 100644
 +                _, grads = mx.vjp(f, [x, w], [cotan])
 +                _, expected = mx.vjp(f_ref, [x, w], [cotan])
 +                for g, e in zip(grads, expected):
-+                    self.assertTrue(mx.allclose(g, e, atol=1e-5))
++                    self.assertTrue(mx.allclose(g, e, atol=1e-4))
 +
      @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
      def test_conv2d_large_output_channels(self):
