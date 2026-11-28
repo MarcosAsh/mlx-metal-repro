@@ -1,0 +1,45 @@
+diff --git a/mlx/backend/metal/conv.cpp b/mlx/backend/metal/conv.cpp
+index 0049596..7eeed0d 100644
+--- a/mlx/backend/metal/conv.cpp
++++ b/mlx/backend/metal/conv.cpp
+@@ -1061,12 +1061,13 @@ void dispatch_conv_3D_gpu(
+         s, d, in, wt, out, conv_params, copies);
+   }
+ 
+-  // Decompose 3D conv to per-frame 2D convs
++  // Decompose 3D conv to per-frame 2D convs. The output depth shows that
++  // there is no depth padding at the start or at the end.
+   constexpr int kSmallKdLimit3D = 7;
+   if (is_idil_one && mod16_channels && conv_params.groups == 1 &&
+       conv_params.N == 1 && conv_params.wS[0] <= kSmallKdLimit3D &&
+       conv_params.str[0] == 1 && conv_params.kdil[0] == 1 &&
+-      conv_params.pad[0] == 0) {
++      conv_params.oS[0] == conv_params.iS[0] - conv_params.wS[0] + 1) {
+     return small_kd_conv_3D_gpu(s, d, in, wt, out, conv_params, copies);
+   }
+ 
+diff --git a/python/tests/test_conv.py b/python/tests/test_conv.py
+index c8bc86c..0273d94 100644
+--- a/python/tests/test_conv.py
++++ b/python/tests/test_conv.py
+@@ -1686,6 +1686,20 @@ class TestConv(mlx_tests.MLXTestCase):
+                     f"C{Cin}->{Cout} k{kd}{kh}{kw} flip={flip}",
+                 )
+ 
++        # Depth padding at the end must not read past the end of the input
++        D, H, W, C, kd = 4, 4, 4, 16, 3
++        size = D * H * W * C
++        storage = mx.concatenate([mx.ones(size), mx.full((size,), float("nan"))])
++        x = storage[:size].reshape(1, D, H, W, C)
++        w = mx.ones((C, kd, 1, 1, C))
++        for hi in (1, 2):
++            y = mx.conv_general(x, w, padding=([0, 0, 0], [hi, 0, 0]))
++            taps = [min(kd, D - t) for t in range(y.shape[1])]
++            expected = C * mx.array(taps, dtype=mx.float32)
++            self.assertEqualArray(
++                y, mx.broadcast_to(expected[:, None, None, None], y.shape)
++            )
++
+     def test_grouped_conv_padding_stays_in_output(self):
+         # groups takes the direct CPU kernel. Padding taller than the output
+         # used to run the border loop past the buffer.

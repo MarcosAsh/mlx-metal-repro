@@ -1,0 +1,49 @@
+diff --git a/mlx/backend/metal/conv.cpp b/mlx/backend/metal/conv.cpp
+index 0049596..77ddc7f 100644
+--- a/mlx/backend/metal/conv.cpp
++++ b/mlx/backend/metal/conv.cpp
+@@ -49,12 +49,9 @@ inline int max_unfold_rows(metal::Device& d, size_t row_bytes, int total_rows) {
+ }
+ 
+ inline auto winograd_padded_size(const MLXConvParams<2>& conv_params) {
+-  int64_t pad_h = static_cast<int64_t>(conv_params.iS[0]) +
+-      2 * static_cast<int64_t>(conv_params.pad[0]);
+-  int64_t pad_w = static_cast<int64_t>(conv_params.iS[1]) +
+-      2 * static_cast<int64_t>(conv_params.pad[1]);
+-  int padded_h = safe_cast(6 * ceildiv(pad_h - 2, 6) + 2, "conv");
+-  int padded_w = safe_cast(6 * ceildiv(pad_w - 2, 6) + 2, "conv");
++  // Use the output size, the high padding can be different from pad.
++  int padded_h = safe_cast(6 * ceildiv(conv_params.oS[0], 6) + 2, "conv");
++  int padded_w = safe_cast(6 * ceildiv(conv_params.oS[1], 6) + 2, "conv");
+   return std::make_tuple(padded_h, padded_w);
+ }
+ 
+diff --git a/python/tests/test_conv.py b/python/tests/test_conv.py
+index c8bc86c..f987d32 100644
+--- a/python/tests/test_conv.py
++++ b/python/tests/test_conv.py
+@@ -1653,6 +1653,24 @@ class TestConv(mlx_tests.MLXTestCase):
+         for i in range(3):
+             self.assertTrue(np.array_equal(gemm[i], single[0]))
+ 
++    def test_conv2d_winograd_asymmetric_padding(self):
++        # Large enough for Winograd, with high padding different from low
++        np.random.seed(0)
++        x = mx.array(np.random.normal(size=(1, 68, 68, 128)).astype(np.float32))
++        w = mx.array(
++            (np.random.normal(size=(128, 3, 3, 128)) * 0.05).astype(np.float32)
++        )
++        for lo, hi in (
++            ([0, 0], [1, 1]),
++            ([0, 0], [0, 2]),
++            ([1, 0], [2, 1]),
++            ([2, 2], [0, 0]),
++        ):
++            with self.subTest(lo=lo, hi=hi):
++                y = mx.conv_general(x, w, padding=(lo, hi))
++                y_cpu = mx.conv_general(x, w, padding=(lo, hi), stream=mx.cpu)
++                self.assertTrue(mx.allclose(y, y_cpu, atol=1e-3))
++
+     def test_conv2d_large_filter_small_channels(self):
+         x = mx.random.normal(shape=(1, 181, 181, 1))
+         w = mx.random.normal(shape=(1, 182, 182, 1))

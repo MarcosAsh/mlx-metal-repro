@@ -1,0 +1,59 @@
+name: conv asymmetric padding
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [main, winograd, smallkd]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 5a48f9c
+      - name: Apply both new tests only
+        if: matrix.variant == 'main'
+        run: |
+          git -C mlx apply --include='python/tests/*' ../winograd.diff
+          git -C mlx apply --include='python/tests/*' ../smallkd.diff
+      - name: Apply one fix
+        if: matrix.variant != 'main'
+        run: git -C mlx apply ../${{ matrix.variant }}.diff
+      - run: git -C mlx diff --stat && git -C mlx rev-parse HEAD
+      - run: pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
+      - run: pip install dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.variant }}
+          path: dist/*.whl
+      - run: python -c "import mlx.core as mx, platform; print(mx.__version__, platform.platform(), mx.default_device(), mx.device_info())"
+      - run: python probe.py
+        continue-on-error: true
+      - run: python minrepro.py
+        continue-on-error: true
+      - run: python bench.py
+        continue-on-error: true
+      - name: New winograd test
+        run: python -m unittest -v test_conv.TestConv.test_conv2d_winograd_asymmetric_padding
+        working-directory: mlx/python/tests
+        continue-on-error: true
+      - name: Small-kd test with the new end padding block
+        run: python -m unittest -v test_conv.TestConv.test_conv_3D_small_kd_decomposition
+        working-directory: mlx/python/tests
+        continue-on-error: true
+      - name: Full test_conv
+        run: python -m unittest -v test_conv 2>&1 | tail -80
+        shell: bash
+        working-directory: mlx/python/tests
+        continue-on-error: ${{ matrix.variant == 'main' }}
+      - name: Full python suite
+        if: matrix.variant != 'main'
+        run: python -m unittest discover -s . 2>&1 | tail -60
+        shell: bash
+        working-directory: mlx/python/tests
