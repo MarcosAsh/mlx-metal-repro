@@ -17,10 +17,10 @@ jobs:
         with:
           python-version: "3.11"
       - if: matrix.mlx == 'release'
-        run: pip install numpy mlx==0.32.4
+        run: pip install numpy mlx==0.32.5
       - if: matrix.mlx == 'main'
         run: |
-          git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout a8f66b590
+          git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 5a48f9c
           pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip install ./mlx
       - run: python -c "import mlx.core as mx, platform; print(mx.__version__, platform.platform(), mx.metal.device_info())"
       - run: python repro.py
