@@ -1,0 +1,289 @@
+diff --git a/mlx/backend/cpu/arange.h b/mlx/backend/cpu/arange.h
+index 9e9b03bd..e2283a3a 100644
+--- a/mlx/backend/cpu/arange.h
++++ b/mlx/backend/cpu/arange.h
+@@ -12,13 +12,26 @@ namespace {
+ template <typename T>
+ void arange(T start, T next, array& out, size_t size, Stream stream) {
+   auto ptr = out.data<T>();
+-  auto step_size = next - start;
+   auto& encoder = cpu::get_command_encoder(stream);
+   encoder.set_output_array(out);
+-  encoder.dispatch([ptr, start, step_size, size]() mutable {
+-    for (int i = 0; i < size; ++i) {
+-      ptr[i] = start;
+-      start += step_size;
++  encoder.dispatch([ptr, start, next, size]() mutable {
++    if constexpr (std::is_integral_v<T>) {
++      auto step_size = next - start;
++      for (size_t i = 0; i < size; ++i) {
++        ptr[i] = start;
++        start += step_size;
++      }
++    } else {
++      // A running sum drifts, so compute start + i * step like numpy, in
++      // float for the half types.
++      using U = std::conditional_t<sizeof(T) == 2, float, T>;
++      U step_size = static_cast<U>(next) - static_cast<U>(start);
++      if (size > 0) {
++        ptr[0] = start;
++      }
++      for (int64_t i = 1; i < size; ++i) {
++        ptr[i] = static_cast<T>(static_cast<U>(start) + i * step_size);
++      }
+     }
+   });
+ }
+diff --git a/mlx/backend/cpu/gemms/bnns.cpp b/mlx/backend/cpu/gemms/bnns.cpp
+index 45c2a107..cec9c0f3 100644
+--- a/mlx/backend/cpu/gemms/bnns.cpp
++++ b/mlx/backend/cpu/gemms/bnns.cpp
+@@ -4,6 +4,7 @@
+ #include "mlx/array.h"
+ #include "mlx/backend/common/utils.h"
+ #include "mlx/backend/cpu/gemm.h"
++#include "mlx/backend/cpu/gemms/simd_gemm.h"
+ #include "mlx/dtype.h"
+ 
+ namespace mlx::core {
+@@ -193,6 +194,30 @@ void matmul<bfloat16_t>(
+     const Strides& a_strides,
+     const Shape& b_shape,
+     const Strides& b_strides) {
++  // BNNS crashes on a transposed bfloat16 A with two rows
++  auto ndim = a_shape.size();
++  size_t M = a_shape[ndim - 2];
++  if (a_transposed && M == 2) {
++    size_t N = b_shape[ndim - 1];
++    size_t K = a_shape[ndim - 1];
++    for (size_t i = 0; i < batch_size; ++i) {
++      simd_gemm<bfloat16_t, float>(
++          a + elem_to_loc(M * K * i, a_shape, a_strides),
++          b + elem_to_loc(K * N * i, b_shape, b_strides),
++          out + M * N * i,
++          a_transposed,
++          b_transposed,
++          M,
++          N,
++          K,
++          lda,
++          ldb,
++          ldc,
++          alpha,
++          beta);
++    }
++    return;
++  }
+   matmul_bnns(
+       a,
+       b,
+diff --git a/mlx/linalg.cpp b/mlx/linalg.cpp
+index aea5f95a..9ff91378 100644
+--- a/mlx/linalg.cpp
++++ b/mlx/linalg.cpp
+@@ -65,6 +65,15 @@ inline array l2_norm(
+   }
+ }
+ 
++// Max of non-negative values, 0 over an empty axis like numpy.
++inline array nonneg_max(
++    const array& a,
++    const std::vector<int>& axes,
++    bool keepdims,
++    StreamOrDevice s) {
++  return a.size() == 0 ? sum(a, axes, keepdims, s) : max(a, axes, keepdims, s);
++}
++
+ inline array vector_norm(
+     const array& a,
+     const double ord,
+@@ -79,7 +88,7 @@ inline array vector_norm(
+   } else if (ord == 2.0) {
+     return l2_norm(a, axis, keepdims, s);
+   } else if (ord == std::numeric_limits<double>::infinity()) {
+-    return astype(max(abs(a, s), axis, keepdims, s), dtype, s);
++    return astype(nonneg_max(abs(a, s), axis, keepdims, s), dtype, s);
+   } else if (ord == -std::numeric_limits<double>::infinity()) {
+     return astype(min(abs(a, s), axis, keepdims, s), dtype, s);
+   } else {
+@@ -108,13 +117,15 @@ inline array matrix_norm(
+   } else if (ord == 1.0) {
+     col_axis -= (!keepdims && col_axis > row_axis && col_axis > 0);
+     return astype(
+-        max(sum(abs(a, s), row_axis, keepdims, s), col_axis, keepdims, s),
++        nonneg_max(
++            sum(abs(a, s), row_axis, keepdims, s), {col_axis}, keepdims, s),
+         dtype,
+         s);
+   } else if (ord == std::numeric_limits<double>::infinity()) {
+     row_axis -= (!keepdims && row_axis > col_axis && row_axis > 0);
+     return astype(
+-        max(sum(abs(a, s), col_axis, keepdims, s), row_axis, keepdims, s),
++        nonneg_max(
++            sum(abs(a, s), col_axis, keepdims, s), {row_axis}, keepdims, s),
+         dtype,
+         s);
+   } else if (ord == -std::numeric_limits<double>::infinity()) {
+@@ -128,7 +139,7 @@ inline array matrix_norm(
+         ? moveaxis(moveaxis(a, row_axis, -1, s), col_axis, -1, s)
+         : moveaxis(moveaxis(a, col_axis, -1, s), row_axis, -2, s);
+     a_matrix = svd(a_matrix, false, s).at(0);
+-    a_matrix = (ord == 2.0) ? max(a_matrix, -1, false, s)
++    a_matrix = (ord == 2.0) ? nonneg_max(a_matrix, {-1}, false, s)
+                             : min(a_matrix, -1, false, s);
+     if (keepdims) {
+       std::vector<int> sorted_axes = (row_axis < col_axis)
+diff --git a/mlx/ops.cpp b/mlx/ops.cpp
+index 94b4d677..5644e977 100644
+--- a/mlx/ops.cpp
++++ b/mlx/ops.cpp
+@@ -3809,10 +3809,6 @@ array gather(
+ }
+ 
+ array kron(const array& a, const array& b, StreamOrDevice s /* = {} */) {
+-  if (a.size() == 0 || b.size() == 0) {
+-    throw std::invalid_argument("[kron] Input arrays cannot be empty.");
+-  }
+-
+   int ndim = std::max(a.ndim(), b.ndim());
+   Shape a_shape(2 * ndim, 1);
+   Shape b_shape(2 * ndim, 1);
+@@ -3937,6 +3933,11 @@ array take_along_axis(
+   auto inputs =
+       broadcast_arrays({a, indices}, std::vector<int>{axis - int(a.ndim())}, s);
+ 
++  if (a.shape(axis) == 0 && inputs[1].size() != 0) {
++    throw std::invalid_argument(
++        "[take_along_axis] Cannot do a non-empty take from an empty axis.");
++  }
++
+   auto out_shape = inputs[1].shape();
+   return array(
+       std::move(out_shape),
+diff --git a/python/tests/test_blas.py b/python/tests/test_blas.py
+index 53f846b8..ea71b883 100644
+--- a/python/tests/test_blas.py
++++ b/python/tests/test_blas.py
+@@ -973,6 +973,33 @@ class TestBlas(mlx_tests.MLXTestCase):
+                         ref_c = 0.5 * ref + 2.0 * c_r
+                         self.assertTrue(np.allclose(out, ref_c, 1e-2, 0.125 * scale))
+ 
++    def test_half_matmul_transposed(self):
++        # A transposed bfloat16 lhs with two rows used to crash BNNS on macOS
++        np.random.seed(0)
++        for dtype in (mx.float16, mx.bfloat16):
++            for a_batch, b_batch, M, K, N in [
++                ((), (), 2, 2, 8),
++                ((), (), 2, 8, 2),
++                ((3,), (3,), 2, 5, 4),
++                ((1,), (3,), 2, 5, 4),
++                ((3,), (1,), 2, 5, 4),
++                ((), (), 3, 5, 7),
++            ]:
++                a = mx.array(np.random.normal(size=(*a_batch, K, M))).astype(dtype)
++                a = mx.swapaxes(a, -1, -2)
++                b = mx.array(np.random.normal(size=(*b_batch, K, N))).astype(dtype)
++                c = mx.array(np.random.normal(size=(N,))).astype(dtype)
++                a_r, b_r, c_r = (np.array(x.astype(mx.float32)) for x in (a, b, c))
++                shape = (a_batch, b_batch, M, K, N)
++                with self.subTest(dtype=str(dtype), shape=shape):
++                    out = mx.matmul(a, b).astype(mx.float32)
++                    self.assertTrue(np.allclose(out, a_r @ b_r, 1e-2, 1e-2))
++                    out = mx.addmm(c, a, b, 0.5, 2.0)
++                    ref = 0.5 * (a_r @ b_r) + 2.0 * c_r
++                    self.assertTrue(
++                        np.allclose(out.astype(mx.float32), ref, 1e-2, 2e-2)
++                    )
++
+     def test_matmul_large_output(self):
+         if not mx.cuda.is_available() or mx.default_device() == mx.cpu:
+             self.skipTest("CUDA only")
+diff --git a/python/tests/test_linalg.py b/python/tests/test_linalg.py
+index 12065835..12dfd1a3 100644
+--- a/python/tests/test_linalg.py
++++ b/python/tests/test_linalg.py
+@@ -87,6 +87,26 @@ class TestLinalg(mlx_tests.MLXTestCase):
+                             np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-6)
+                         )
+ 
++    def test_norm_empty(self):
++        # The max based norms are 0 over an empty axis, like numpy
++        inf = float("inf")
++        for shape, ord, axis in [
++            ((0,), inf, None),
++            ((3, 0), inf, 1),
++            ((3, 0), 1, (0, 1)),
++            ((0, 3), inf, (0, 1)),
++            ((2, 0, 3), 2, (1, 2)),
++        ]:
++            stream = mx.cpu if ord == 2 else mx.default_device()
++            for keepdims in [True, False]:
++                out_np = np.linalg.norm(np.zeros(shape), ord, axis, keepdims)
++                out_mx = mx.linalg.norm(
++                    mx.zeros(shape), ord, axis, keepdims, stream=stream
++                )
++                with self.subTest(shape=shape, ord=ord, axis=axis, keepdims=keepdims):
++                    self.assertEqual(out_mx.shape, out_np.shape)
++                    self.assertTrue(np.array_equal(out_mx, out_np))
++
+     def test_complex_norm(self):
+         for shape in [(3,), (2, 3), (2, 3, 3)]:
+             x_np = np.random.uniform(size=shape).astype(
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 2d414209..854c5958 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -1594,11 +1594,12 @@ class TestOps(mlx_tests.MLXTestCase):
+         z = mx.kron(x, y)
+         self.assertEqual(z.tolist(), [[3, 4, 6, 8], [5, 6, 10, 12]])
+ 
+-        # Test with empty array
+-        x = mx.array([])
+-        y = mx.array([1, 2])
+-        with self.assertRaises(ValueError):
+-            mx.kron(x, y)
++        # Empty inputs give an empty result, like numpy
++        for a_shape, b_shape in [((0,), (2,)), ((2, 0), (3, 2)), ((3, 2), (0,))]:
++            z = mx.kron(mx.zeros(a_shape), mx.zeros(b_shape))
++            self.assertEqual(
++                z.shape, np.kron(np.zeros(a_shape), np.zeros(b_shape)).shape
++            )
+ 
+     def test_take(self):
+         # Shape: 4 x 3 x 2
+@@ -1703,6 +1704,17 @@ class TestOps(mlx_tests.MLXTestCase):
+             out_mlx = mx.take_along_axis(a_mlx, mx.reshape(idx_mlx, shape), axis=ax)
+             self.assertTrue(np.array_equal(out_np, np.array(out_mlx)))
+ 
++        # Taking from an empty axis raises, like numpy
++        a = mx.zeros((3, 0))
++        with self.assertRaises(ValueError):
++            mx.take_along_axis(a, mx.zeros((3, 2), mx.int32), axis=1)
++        with self.assertRaises(ValueError):
++            mx.take_along_axis(a, mx.zeros((2,), mx.int32), axis=None)
++        out = mx.take_along_axis(a, mx.zeros((3, 0), mx.int32), axis=1)
++        self.assertEqual(out.shape, (3, 0))
++        out = mx.take_along_axis(mx.zeros((0, 0)), mx.zeros((1, 2), mx.int32), axis=1)
++        self.assertEqual(out.shape, (0, 2))
++
+     def test_indexing_large_strided_view(self):
+         # A strided view whose logical size fits int32 can still reach past
+         # INT32_MAX elements through its strides; indexing ops must use 64-bit
+@@ -2106,6 +2118,17 @@ class TestOps(mlx_tests.MLXTestCase):
+         self.assertEqual(result.dtype, mx.int32)
+         self.assertEqual(result.tolist(), [n - 1, n, -2147483648, -2147483647])
+ 
++    def test_arange_float_step(self):
++        # Each element is start + i * step, so the error does not grow
++        for start, stop, step, dtype in [
++            (0, 102.5, 0.1, np.float32),
++            (0, 3000, 1, np.float16),
++        ]:
++            a = mx.arange(start, stop, step, dtype=getattr(mx, dtype.__name__))
++            expected = np.arange(start, stop, step, dtype=dtype)
++            with self.subTest(dtype=dtype):
++                self.assertTrue(np.allclose(a, expected, rtol=1e-6, atol=1e-6))
++
+     def test_hanning_general(self):
+         a = mx.hanning(10)
+         expected = np.hanning(10)
