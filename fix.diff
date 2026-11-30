@@ -1,53 +1,68 @@
 diff --git a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
-index 72526d49..ebde75dd 100644
+index 72526d49..37ab94ed 100644
 --- a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
 +++ b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
-@@ -585,6 +585,14 @@ template <
+@@ -585,8 +585,15 @@ template <
      loader_v.next();
    }
  
-+  // Rows with every key masked give zeros, like the vector kernels
+-  // Normalize output
+-  Otile.template row_bin_op<DivOp>(sum_score);
++  // Normalize output, and zero the rows with every key masked
++  AccumType norm[kRowsPT];
 +  STEEL_PRAGMA_UNROLL
 +  for (short i = 0; i < kRowsPT; ++i) {
-+    if (max_score[i] == Limits<AccumType>::finite_min) {
-+      sum_score[i] = Limits<AccumType>::max;
-+    }
++    norm[i] = (max_score[i] == Limits<AccumType>::finite_min)
++        ? Limits<AccumType>::max
++        : sum_score[i];
 +  }
-+
-   // Normalize output
-   Otile.template row_bin_op<DivOp>(sum_score);
++  Otile.template row_bin_op<DivOp>(norm);
    threadgroup_barrier(mem_flags::mem_none);
+ 
+   // Store the logsumexp for the backward pass
 diff --git a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
-index 6fab43ea..1b306ecd 100644
+index 6fab43ea..ba6964d6 100644
 --- a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
 +++ b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
-@@ -528,6 +528,10 @@ template <
+@@ -528,7 +528,10 @@ template <
    metal::vec<AccumType, kRowsPT> rcp;
    STEEL_PRAGMA_UNROLL
    for (short i = 0; i < kRowsPT; ++i) {
-+    // Rows with every key masked give zeros, like the vector kernels
-+    if (max_score[i] == Limits<AccumType>::finite_min) {
-+      sum_score[i] = Limits<AccumType>::max;
-+    }
-     rcp[i] = 1.f / sum_score[i];
+-    rcp[i] = 1.f / sum_score[i];
++    // Rows with every key masked give zeros
++    rcp[i] = (max_score[i] == Limits<AccumType>::finite_min)
++        ? 0.f
++        : 1.f / sum_score[i];
    }
  
-@@ -1016,6 +1020,10 @@ template <
+   Otile.template row_bin_op<MulOp>(rcp);
+@@ -1016,7 +1019,10 @@ template <
    metal::vec<AccumType, kRowsPT> rcp;
    STEEL_PRAGMA_UNROLL
    for (short i = 0; i < kRowsPT; ++i) {
-+    // Rows with every key masked give zeros, like the vector kernels
-+    if (max_score[i] == Limits<AccumType>::finite_min) {
-+      sum_score[i] = Limits<AccumType>::max;
-+    }
-     rcp[i] = 1.f / sum_score[i];
+-    rcp[i] = 1.f / sum_score[i];
++    // Rows with every key masked give zeros
++    rcp[i] = (max_score[i] == Limits<AccumType>::finite_min)
++        ? 0.f
++        : 1.f / sum_score[i];
    }
  
+   if (save_lse && d_group == 0 && sn == 0) {
 diff --git a/mlx/backend/metal/scaled_dot_product_attention.cpp b/mlx/backend/metal/scaled_dot_product_attention.cpp
-index c554481c..1568d189 100644
+index c554481c..ea3e852f 100644
 --- a/mlx/backend/metal/scaled_dot_product_attention.cpp
 +++ b/mlx/backend/metal/scaled_dot_product_attention.cpp
-@@ -1214,7 +1214,8 @@ std::tuple<bool, std::string> has_fused_kernel(
+@@ -1197,6 +1197,9 @@ std::tuple<bool, std::string> has_fused_kernel(
+   if (output_logsumexp && window_size > 0) {
+     return {false, "window support for backward attention is NYI"};
+   }
++  if (output_logsumexp && has_sinks) {
++    return {false, "attention sinks support for backward attention is NYI"};
++  }
+ 
+   if (output_logsumexp && has_arr_mask) {
+     return {
+@@ -1214,7 +1217,8 @@ std::tuple<bool, std::string> has_fused_kernel(
    const int gqa_factor = num_query_heads / num_kv_heads;
  
    std::ostringstream msg;
@@ -57,7 +72,7 @@ index c554481c..1568d189 100644
      const bool supports_d512 = metal::is_nax_available() &&
          (env::enable_tf32() || q.dtype() != float32);
      const bool asymmetric = query_head_dim == 96 && value_head_dim == 64;
-@@ -1863,13 +1864,7 @@ void ScaledDotProductAttention::eval_gpu(
+@@ -1863,13 +1867,7 @@ void ScaledDotProductAttention::eval_gpu(
    }
  
    // We are in vector mode ie single query
@@ -73,16 +88,16 @@ index c554481c..1568d189 100644
        if (arr.flags().row_contiguous) {
          return true;
 diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
-index 95902f7b..b4abddf1 100644
+index 95902f7b..d5aa27bd 100644
 --- a/python/tests/test_fast_sdpa.py
 +++ b/python/tests/test_fast_sdpa.py
-@@ -816,6 +816,27 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
+@@ -816,6 +816,28 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                      self.assertFalse(mx.any(mx.isnan(g)))
                      self.assertEqual(mx.abs(g).max().item(), 0.0)
  
 +    def test_sdpa_fully_masked_row_full_kernel(self):
-+        # Same with 9 or more queries, where the fused kernel pads the keys to
-+        # its block size, for bool and -inf masks.
++        # A fully masked row also gives zeros with 9 or more queries, where the
++        # fused kernel pads the keys to its block size.
 +        mx.random.seed(0)
 +        shapes = ((9, 20), (20, 32), (64, 100), (16, 1024))
 +        for D, (qL, kL) in product((64, 128), shapes):
@@ -99,32 +114,35 @@ index 95902f7b..b4abddf1 100644
 +                    out = mx.fast.scaled_dot_product_attention(
 +                        q, k, v, scale=scale, mask=mask
 +                    )
++                    self.assertTrue(mx.array_equal(out[..., 1, :], ref[..., 1, :]))
 +                    self.assertTrue(mx.allclose(out, ref, atol=1e-4, rtol=1e-4))
 +
      def test_sdpa_inf_score(self):
          Lkv = 8
          for D in [4, 128]:
-@@ -1351,6 +1372,29 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
+@@ -1351,6 +1373,31 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
  
                  test_grad(loss_slow, loss_fast, [q, k, v])
  
-+    def test_sdpa_grad_short_query(self):
++    def test_sdpa_grad_qkv(self):
++        # Only q, k and v gradients can take the fused VJP
 +        mx.random.seed(0)
-+        D = 64
-+        k = mx.random.normal(shape=(1, 2, 64, D))
-+        v = mx.random.normal(shape=(1, 2, 64, D))
-+        for qL, mask in product((1, 8), (None, "causal")):
-+            with self.subTest(qL=qL, mask=mask):
++        sinks = mx.random.normal(shape=(2,))
++        cases = product((64, 72), (1, 8, 16), (None, "causal"), (None, sinks))
++        for D, qL, mask, s in cases:
++            with self.subTest(D=D, qL=qL, mask=mask, sinks=s is not None):
 +                q = mx.random.normal(shape=(1, 2, qL, D))
++                k = mx.random.normal(shape=(1, 2, 64, D))
++                v = mx.random.normal(shape=(1, 2, 64, D))
 +                cotan = mx.random.normal(shape=(1, 2, qL, D))
 +
 +                def fast(q, k, v):
 +                    return mx.fast.scaled_dot_product_attention(
-+                        q, k, v, scale=D**-0.5, mask=mask
++                        q, k, v, scale=D**-0.5, mask=mask, sinks=s
 +                    )
 +
 +                def ref(q, k, v):
-+                    return mlx_ref_attn(q, k, v, scale=D**-0.5, mask=mask)
++                    return mlx_ref_attn(q, k, v, scale=D**-0.5, mask=mask, sinks=s)
 +
 +                _, grads = mx.vjp(fast, [q, k, v], [cotan])
 +                _, expected = mx.vjp(ref, [q, k, v], [cotan])
