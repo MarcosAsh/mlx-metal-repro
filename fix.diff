@@ -1,0 +1,85 @@
+diff --git a/mlx/backend/metal/conv.cpp b/mlx/backend/metal/conv.cpp
+index 00495961..3165c883 100644
+--- a/mlx/backend/metal/conv.cpp
++++ b/mlx/backend/metal/conv.cpp
+@@ -49,12 +49,9 @@ inline int max_unfold_rows(metal::Device& d, size_t row_bytes, int total_rows) {
+ }
+ 
+ inline auto winograd_padded_size(const MLXConvParams<2>& conv_params) {
+-  int64_t pad_h = static_cast<int64_t>(conv_params.iS[0]) +
+-      2 * static_cast<int64_t>(conv_params.pad[0]);
+-  int64_t pad_w = static_cast<int64_t>(conv_params.iS[1]) +
+-      2 * static_cast<int64_t>(conv_params.pad[1]);
+-  int padded_h = safe_cast(6 * ceildiv(pad_h - 2, 6) + 2, "conv");
+-  int padded_w = safe_cast(6 * ceildiv(pad_w - 2, 6) + 2, "conv");
++  // pad has only the low padding, so size the buffer from the output tiles.
++  int padded_h = safe_cast(6 * ceildiv(conv_params.oS[0], 6) + 2, "conv");
++  int padded_w = safe_cast(6 * ceildiv(conv_params.oS[1], 6) + 2, "conv");
+   return std::make_tuple(padded_h, padded_w);
+ }
+ 
+@@ -1061,12 +1058,13 @@ void dispatch_conv_3D_gpu(
+         s, d, in, wt, out, conv_params, copies);
+   }
+ 
+-  // Decompose 3D conv to per-frame 2D convs
++  // Decompose 3D conv to per-frame 2D convs, only with no depth padding.
++  // pad has only the low padding, so check the output depth.
+   constexpr int kSmallKdLimit3D = 7;
+   if (is_idil_one && mod16_channels && conv_params.groups == 1 &&
+       conv_params.N == 1 && conv_params.wS[0] <= kSmallKdLimit3D &&
+       conv_params.str[0] == 1 && conv_params.kdil[0] == 1 &&
+-      conv_params.pad[0] == 0) {
++      conv_params.oS[0] == conv_params.iS[0] - conv_params.wS[0] + 1) {
+     return small_kd_conv_3D_gpu(s, d, in, wt, out, conv_params, copies);
+   }
+ 
+diff --git a/python/tests/test_conv.py b/python/tests/test_conv.py
+index c8bc86c9..68dfcdff 100644
+--- a/python/tests/test_conv.py
++++ b/python/tests/test_conv.py
+@@ -1653,6 +1653,23 @@ class TestConv(mlx_tests.MLXTestCase):
+         for i in range(3):
+             self.assertTrue(np.array_equal(gemm[i], single[0]))
+ 
++    def test_conv2d_winograd_asymmetric_padding(self):
++        # Large enough for Winograd. 68 - 2 is a multiple of 6, so any high
++        # padding above the low padding needs one more tile.
++        np.random.seed(0)
++        x = mx.array(np.random.normal(size=(1, 68, 68, 32)).astype(np.float32))
++        w = mx.array((np.random.normal(size=(224, 3, 3, 32)) * 0.05).astype(np.float32))
++        for lo, hi in (
++            ([0, 0], [1, 1]),
++            ([0, 0], [0, 2]),
++            ([1, 0], [2, 1]),
++            ([2, 2], [0, 0]),
++        ):
++            with self.subTest(lo=lo, hi=hi):
++                y = mx.conv_general(x, w, padding=(lo, hi))
++                y_cpu = mx.conv_general(x, w, padding=(lo, hi), stream=mx.cpu)
++                self.assertTrue(mx.allclose(y, y_cpu, atol=1e-3))
++
+     def test_conv2d_large_filter_small_channels(self):
+         x = mx.random.normal(shape=(1, 181, 181, 1))
+         w = mx.random.normal(shape=(1, 182, 182, 1))
+@@ -1686,6 +1703,20 @@ class TestConv(mlx_tests.MLXTestCase):
+                     f"C{Cin}->{Cout} k{kd}{kh}{kw} flip={flip}",
+                 )
+ 
++        # Depth padding at the end must not read past the end of the input
++        D, H, W, C, kd = 4, 4, 4, 16, 3
++        size = D * H * W * C
++        storage = mx.concatenate([mx.ones(size), mx.full((size,), float("nan"))])
++        x = storage[:size].reshape(1, D, H, W, C)
++        w = mx.ones((C, kd, 1, 1, C))
++        for hi in (1, 2):
++            y = mx.conv_general(x, w, padding=([0, 0, 0], [hi, 0, 0]))
++            taps = [min(kd, D - t) for t in range(y.shape[1])]
++            expected = C * mx.array(taps, dtype=mx.float32)
++            self.assertEqualArray(
++                y, mx.broadcast_to(expected[:, None, None, None], y.shape)
++            )
++
+     def test_grouped_conv_padding_stays_in_output(self):
+         # groups takes the direct CPU kernel. Padding taller than the output
+         # used to run the border loop past the buffer.
