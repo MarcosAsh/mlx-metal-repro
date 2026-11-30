@@ -1,19 +1,5 @@
-diff --git a/mlx/array.cpp b/mlx/array.cpp
-index 3450d5d9..18799458 100644
---- a/mlx/array.cpp
-+++ b/mlx/array.cpp
-@@ -143,7 +143,8 @@ bool array::is_available() const {
- }
- 
- void array::wait() {
--  if (!is_available()) {
-+  if (status() != Status::available) {
-+    // Wait even if the event is signaled, so its error is raised.
-     if (event().valid()) {
-       event().wait();
-       detach_event();
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 100b74ae..6db210a5 100644
+index 100b74ae..0a2707d9 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
 @@ -555,13 +555,20 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
@@ -42,8 +28,8 @@ index 100b74ae..6db210a5 100644
    // Metal locks a command buffer's residency at commit time, so attach any
    // sets created since the last commit first.
    residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
-+  // Keep the waits until a buffer that ends with a signal, like the last one
-+  // of an eval, so the signals after them get their errors.
++  // Keep the waits until a buffer ends with a signal, as at the end of an
++  // eval, so the signals after them get their errors.
 +  std::vector<Event> wait_events;
 +  if (signal_last_) {
 +    std::swap(wait_events, wait_events_);
@@ -90,7 +76,7 @@ index 100b74ae..6db210a5 100644
          buffer_->computeCommandEncoder(MTL::DispatchTypeConcurrent));
      fence_ = NS::TransferPtr(device_.mtl_device()->newFence());
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index c0ff6a3c..7ddb3cf4 100644
+index c0ff6a3c..3debb76c 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
 @@ -130,7 +130,9 @@ class MLX_API CommandEncoder {
@@ -98,7 +84,7 @@ index c0ff6a3c..7ddb3cf4 100644
    // The events hooked to current command buffer.
    std::vector<Event> wait_events_;
 -  std::vector<std::tuple<Event, uint64_t>> signal_events_;
-+  // The flag is set for events signaled after a wait.
++  // The flag marks signals after a wait.
 +  std::vector<std::tuple<Event, uint64_t, bool>> signal_events_;
 +  bool signal_last_{false};
  
@@ -153,7 +139,7 @@ index 38a387c9..fa6ef1db 100644
  
  std::atomic<Error*>& Event::error() {
 diff --git a/mlx/backend/metal/event.h b/mlx/backend/metal/event.h
-index d1e43fa0..5028e0dc 100644
+index d1e43fa0..cd4d5ac4 100644
 --- a/mlx/backend/metal/event.h
 +++ b/mlx/backend/metal/event.h
 @@ -17,6 +17,17 @@ class EventImpl {
@@ -161,7 +147,7 @@ index d1e43fa0..5028e0dc 100644
    }
  
 +  // A signal after a wait gets its error in the completion handler, so host
-+  // waits must also wait for the handler.
++  // waits also wait for the handler.
 +  void set_needs_check(uint64_t value) {
 +    needs_check_ = value;
 +  }
@@ -184,17 +170,16 @@ index d1e43fa0..5028e0dc 100644
    NS::SharedPtr<MTL::SharedEvent> mtl_event_;
  };
 diff --git a/mlx/fast.cpp b/mlx/fast.cpp
-index 9c4fb848..76ed93b2 100644
+index 9c4fb848..cdc86478 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -10,36 +10,45 @@
+@@ -10,36 +10,44 @@
  
  namespace mlx::core::fast {
  
 +namespace {
 +
-+// Make the fallback a function of the inputs in argnums only, as the other
-+// inputs such as integer indices have no gradient.
++// Differentiate only the inputs in argnums, as indices have no gradient.
 +auto select_argnums(
 +    const std::function<std::vector<array>(std::vector<array>)>& fallback,
 +    const std::vector<array>& primals,
@@ -253,10 +238,10 @@ index 9c4fb848..76ed93b2 100644
  
  std::pair<std::vector<array>, std::vector<int>> Custom::vmap(
 diff --git a/python/tests/test_eval.py b/python/tests/test_eval.py
-index 1ea63208..db170f0e 100644
+index 1ea63208..d6ca6892 100644
 --- a/python/tests/test_eval.py
 +++ b/python/tests/test_eval.py
-@@ -255,6 +255,32 @@ class TestEval(mlx_tests.MLXTestCase):
+@@ -255,6 +255,33 @@ class TestEval(mlx_tests.MLXTestCase):
          self.assertTrue(mx.all(x == 6.0).item())
          self.assertEqual((mx.ones((4,), stream=mx.cpu) + 1).sum().item(), 8.0)
  
@@ -272,6 +257,7 @@ index 1ea63208..db170f0e 100644
 +                x = mx.add(x, 1.0, stream=mx.gpu)
 +            with self.assertRaisesRegex(RuntimeError, "LU factorization"):
 +                mx.eval(x, *outs)
++            # Clear the error the CPU stream keeps
 +            try:
 +                mx.synchronize(mx.cpu)
 +            except RuntimeError:
