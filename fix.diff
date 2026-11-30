@@ -1,0 +1,136 @@
+diff --git a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
+index 72526d49..ebde75dd 100644
+--- a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
++++ b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
+@@ -585,6 +585,14 @@ template <
+     loader_v.next();
+   }
+ 
++  // Rows with every key masked give zeros, like the vector kernels
++  STEEL_PRAGMA_UNROLL
++  for (short i = 0; i < kRowsPT; ++i) {
++    if (max_score[i] == Limits<AccumType>::finite_min) {
++      sum_score[i] = Limits<AccumType>::max;
++    }
++  }
++
+   // Normalize output
+   Otile.template row_bin_op<DivOp>(sum_score);
+   threadgroup_barrier(mem_flags::mem_none);
+diff --git a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
+index 6fab43ea..1b306ecd 100644
+--- a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
++++ b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
+@@ -528,6 +528,10 @@ template <
+   metal::vec<AccumType, kRowsPT> rcp;
+   STEEL_PRAGMA_UNROLL
+   for (short i = 0; i < kRowsPT; ++i) {
++    // Rows with every key masked give zeros, like the vector kernels
++    if (max_score[i] == Limits<AccumType>::finite_min) {
++      sum_score[i] = Limits<AccumType>::max;
++    }
+     rcp[i] = 1.f / sum_score[i];
+   }
+ 
+@@ -1016,6 +1020,10 @@ template <
+   metal::vec<AccumType, kRowsPT> rcp;
+   STEEL_PRAGMA_UNROLL
+   for (short i = 0; i < kRowsPT; ++i) {
++    // Rows with every key masked give zeros, like the vector kernels
++    if (max_score[i] == Limits<AccumType>::finite_min) {
++      sum_score[i] = Limits<AccumType>::max;
++    }
+     rcp[i] = 1.f / sum_score[i];
+   }
+ 
+diff --git a/mlx/backend/metal/scaled_dot_product_attention.cpp b/mlx/backend/metal/scaled_dot_product_attention.cpp
+index c554481c..1568d189 100644
+--- a/mlx/backend/metal/scaled_dot_product_attention.cpp
++++ b/mlx/backend/metal/scaled_dot_product_attention.cpp
+@@ -1214,7 +1214,8 @@ std::tuple<bool, std::string> has_fused_kernel(
+   const int gqa_factor = num_query_heads / num_kv_heads;
+ 
+   std::ostringstream msg;
+-  if (query_sequence_length > 8) {
++  // The vector kernels do not output the logsumexp for the VJP
++  if (query_sequence_length > 8 || output_logsumexp) {
+     const bool supports_d512 = metal::is_nax_available() &&
+         (env::enable_tf32() || q.dtype() != float32);
+     const bool asymmetric = query_head_dim == 96 && value_head_dim == 64;
+@@ -1863,13 +1864,7 @@ void ScaledDotProductAttention::eval_gpu(
+   }
+ 
+   // We are in vector mode ie single query
+-  else if (q_pre.shape(2) <= 8) {
+-    if (outputs.size() > 1) {
+-      throw std::runtime_error(
+-          "[scaled_dot_product_attention] the vector kernels do not produce a "
+-          "logsumexp; the VJP path requires the full-attention kernel.");
+-    }
+-
++  else if (q_pre.shape(2) <= 8 && outputs.size() == 1) {
+     auto q_copy_unless = [](const array& arr) {
+       if (arr.flags().row_contiguous) {
+         return true;
+diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
+index 95902f7b..b4abddf1 100644
+--- a/python/tests/test_fast_sdpa.py
++++ b/python/tests/test_fast_sdpa.py
+@@ -816,6 +816,27 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
+                     self.assertFalse(mx.any(mx.isnan(g)))
+                     self.assertEqual(mx.abs(g).max().item(), 0.0)
+ 
++    def test_sdpa_fully_masked_row_full_kernel(self):
++        # Same with 9 or more queries, where the fused kernel pads the keys to
++        # its block size, for bool and -inf masks.
++        mx.random.seed(0)
++        shapes = ((9, 20), (20, 32), (64, 100), (16, 1024))
++        for D, (qL, kL) in product((64, 128), shapes):
++            q = mx.random.normal(shape=(1, 2, qL, D))
++            k = mx.random.normal(shape=(1, 2, kL, D))
++            v = mx.random.normal(shape=(1, 2, kL, D))
++            scale = 1.0 / D**0.5
++            keep = mx.ones((qL, kL), dtype=mx.bool_)
++            keep[1] = False
++            ref = mlx_ref_attn(q, k, v, scale=scale, mask=keep)
++            ref[..., 1, :] = 0
++            for mask in (keep, mx.where(keep, 0.0, -mx.inf)):
++                with self.subTest(D=D, qL=qL, kL=kL, mask=mask.dtype):
++                    out = mx.fast.scaled_dot_product_attention(
++                        q, k, v, scale=scale, mask=mask
++                    )
++                    self.assertTrue(mx.allclose(out, ref, atol=1e-4, rtol=1e-4))
++
+     def test_sdpa_inf_score(self):
+         Lkv = 8
+         for D in [4, 128]:
+@@ -1351,6 +1372,29 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
+ 
+                 test_grad(loss_slow, loss_fast, [q, k, v])
+ 
++    def test_sdpa_grad_short_query(self):
++        mx.random.seed(0)
++        D = 64
++        k = mx.random.normal(shape=(1, 2, 64, D))
++        v = mx.random.normal(shape=(1, 2, 64, D))
++        for qL, mask in product((1, 8), (None, "causal")):
++            with self.subTest(qL=qL, mask=mask):
++                q = mx.random.normal(shape=(1, 2, qL, D))
++                cotan = mx.random.normal(shape=(1, 2, qL, D))
++
++                def fast(q, k, v):
++                    return mx.fast.scaled_dot_product_attention(
++                        q, k, v, scale=D**-0.5, mask=mask
++                    )
++
++                def ref(q, k, v):
++                    return mlx_ref_attn(q, k, v, scale=D**-0.5, mask=mask)
++
++                _, grads = mx.vjp(fast, [q, k, v], [cotan])
++                _, expected = mx.vjp(ref, [q, k, v], [cotan])
++                for g, e in zip(grads, expected):
++                    self.assertTrue(mx.allclose(g, e, atol=1e-4, rtol=1e-4))
++
+     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+     def test_sdpa_grad_large_scores(self):
+         # The fused backward rebuilds P = exp(scale * S - lse) from the scores
