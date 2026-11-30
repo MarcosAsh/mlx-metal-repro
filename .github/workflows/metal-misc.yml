@@ -1,0 +1,58 @@
+name: cross entropy higher order and cpu error on gpu eval
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 69b01719
+      - run: git -C mlx apply ../fix.diff && git -C mlx diff --stat
+      - run: pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
+      - run: pip install dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-fix
+          path: dist/*.whl
+      - run: python -c "import mlx.core as mx, platform; print(mx.__version__, platform.platform(), mx.default_device(), mx.device_info())"
+      - name: Probes
+        timeout-minutes: 10
+        continue-on-error: true
+        shell: bash
+        run: |
+          python probe_empty_matmul.py
+          python probe_xent.py
+          python probe_poison.py plain
+          python probe_poison.py loop
+          python probe_hang.py
+          python probe_gaps.py
+      - name: Bench
+        timeout-minutes: 10
+        continue-on-error: true
+        run: python bench_eval.py
+      - name: New tests
+        timeout-minutes: 10
+        continue-on-error: true
+        run: python -m unittest -v test_fast.TestFast.test_cross_entropy_higher_order test_eval.TestEval.test_cpu_error_raised_by_gpu_eval
+        working-directory: mlx/python/tests
+      - name: Test files
+        timeout-minutes: 30
+        continue-on-error: true
+        shell: bash
+        run: |
+          for t in test_fast test_eval test_load test_autograd test_blas test_compile; do
+            echo "== $t"; python -m unittest $t 2>&1 | tail -15
+          done
+        working-directory: mlx/python/tests
+      - name: Full python suite
+        timeout-minutes: 45
+        shell: bash
+        run: python -m unittest discover -s . 2>&1 | tail -60
+        working-directory: mlx/python/tests

@@ -1,0 +1,322 @@
+diff --git a/mlx/array.cpp b/mlx/array.cpp
+index 3450d5d9..18799458 100644
+--- a/mlx/array.cpp
++++ b/mlx/array.cpp
+@@ -143,7 +143,8 @@ bool array::is_available() const {
+ }
+ 
+ void array::wait() {
+-  if (!is_available()) {
++  if (status() != Status::available) {
++    // Wait even if the event is signaled, so its error is raised.
+     if (event().valid()) {
+       event().wait();
+       detach_event();
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index 100b74ae..6db210a5 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -555,13 +555,20 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+ void CommandEncoder::signal_event(Event event, uint64_t value) {
+   end_encoding();
+   buffer_->encodeSignalEvent(event.cast<EventImpl>().mtl_event(), value);
+-  signal_events_.push_back({std::move(event), value});
++  // Errors of the waited events are only known in the completion handler.
++  bool after_wait = !wait_events_.empty();
++  if (after_wait) {
++    event.cast<EventImpl>().set_needs_check(value);
++  }
++  signal_events_.push_back({std::move(event), value, after_wait});
++  signal_last_ = true;
+ }
+ 
+ void CommandEncoder::wait_event(Event event, uint64_t value) {
+   end_encoding();
+   buffer_->encodeWait(event.cast<EventImpl>().mtl_event(), value);
+   wait_events_.push_back(std::move(event));
++  signal_last_ = false;
+ }
+ 
+ bool CommandEncoder::needs_commit() const {
+@@ -575,9 +582,16 @@ void CommandEncoder::commit(std::function<void()> completion) {
+   // Metal locks a command buffer's residency at commit time, so attach any
+   // sets created since the last commit first.
+   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
++  // Keep the waits until a buffer that ends with a signal, like the last one
++  // of an eval, so the signals after them get their errors.
++  std::vector<Event> wait_events;
++  if (signal_last_) {
++    std::swap(wait_events, wait_events_);
++  }
++  signal_last_ = false;
+   buffer_->addCompletedHandler(
+       [&error_ = error_,
+-       wait_events = std::move(wait_events_),
++       wait_events = std::move(wait_events),
+        signal_events = std::move(signal_events_),
+        completion = std::move(completion)](MTL::CommandBuffer* cbuf) mutable {
+         if (completion) {
+@@ -601,17 +615,22 @@ void CommandEncoder::commit(std::function<void()> completion) {
+         }
+         // Poison all the signaled events when error happened.
+         if (has_error) {
+-          for (auto& [event, value] : signal_events) {
++          for (auto& [event, value, _] : signal_events) {
+             event.set_error(error_);
+           }
+         }
+         // Metal won't signal the events for us on error, manually signal them
+         // to avoid infinite waiting.
+         if (cbuf->status() == MTL::CommandBufferStatusError) {
+-          for (auto& [event, value] : signal_events) {
++          for (auto& [event, value, _] : signal_events) {
+             event.cast<EventImpl>().signal(value);
+           }
+         }
++        for (auto& [event, value, after_wait] : signal_events) {
++          if (after_wait) {
++            event.cast<EventImpl>().set_checked(value);
++          }
++        }
+       });
+   buffer_->commit();
+   buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+@@ -672,6 +691,7 @@ void CommandEncoder::verify_graph(
+ MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
+   if (!encoder_) {
+     error_.check();
++    signal_last_ = false;
+     encoder_ = NS::RetainPtr(
+         buffer_->computeCommandEncoder(MTL::DispatchTypeConcurrent));
+     fence_ = NS::TransferPtr(device_.mtl_device()->newFence());
+diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
+index c0ff6a3c..7ddb3cf4 100644
+--- a/mlx/backend/metal/device.h
++++ b/mlx/backend/metal/device.h
+@@ -130,7 +130,9 @@ class MLX_API CommandEncoder {
+ 
+   // The events hooked to current command buffer.
+   std::vector<Event> wait_events_;
+-  std::vector<std::tuple<Event, uint64_t>> signal_events_;
++  // The flag is set for events signaled after a wait.
++  std::vector<std::tuple<Event, uint64_t, bool>> signal_events_;
++  bool signal_last_{false};
+ 
+   // Error from previous commited command buffer.
+   Error error_;
+diff --git a/mlx/backend/metal/event.cpp b/mlx/backend/metal/event.cpp
+index 38a387c9..fa6ef1db 100644
+--- a/mlx/backend/metal/event.cpp
++++ b/mlx/backend/metal/event.cpp
+@@ -33,6 +33,20 @@ void EventImpl::signal(uint64_t value) {
+   mtl_event_->setSignaledValue(value);
+ }
+ 
++void EventImpl::set_checked(uint64_t value) {
++  auto checked = checked_.load();
++  while (checked < value && !checked_.compare_exchange_weak(checked, value)) {
++  }
++  checked_.notify_all();
++}
++
++void EventImpl::wait_checked(uint64_t value) {
++  for (auto checked = checked_.load(); !is_checked(value);
++       checked = checked_.load()) {
++    checked_.wait(checked);
++  }
++}
++
+ } // namespace metal
+ 
+ ///////////////////////////////////////////////////////////////////////////////
+@@ -45,7 +59,9 @@ Event::Event(Stream stream) : stream_(stream) {
+ 
+ void Event::wait() {
+   check_error();
+-  cast<metal::EventImpl>().wait(value());
++  auto& event = cast<metal::EventImpl>();
++  event.wait(value());
++  event.wait_checked(value());
+   check_error();
+ }
+ 
+@@ -72,8 +88,9 @@ void Event::signal(Stream stream) {
+ }
+ 
+ bool Event::is_signaled() const {
+-  auto* mtl_event = cast<metal::EventImpl>().mtl_event();
+-  return mtl_event->signaledValue() >= value();
++  auto& event = cast<metal::EventImpl>();
++  return event.mtl_event()->signaledValue() >= value() &&
++      event.is_checked(value());
+ }
+ 
+ std::atomic<Error*>& Event::error() {
+diff --git a/mlx/backend/metal/event.h b/mlx/backend/metal/event.h
+index d1e43fa0..5028e0dc 100644
+--- a/mlx/backend/metal/event.h
++++ b/mlx/backend/metal/event.h
+@@ -17,6 +17,17 @@ class EventImpl {
+     return error_;
+   }
+ 
++  // A signal after a wait gets its error in the completion handler, so host
++  // waits must also wait for the handler.
++  void set_needs_check(uint64_t value) {
++    needs_check_ = value;
++  }
++  void set_checked(uint64_t value);
++  bool is_checked(uint64_t value) const {
++    return needs_check_ < value || checked_ >= value;
++  }
++  void wait_checked(uint64_t value);
++
+   auto* mtl_event() const {
+     return mtl_event_.get();
+   }
+@@ -24,6 +35,8 @@ class EventImpl {
+  private:
+   // All streams outlive events so pointers would be always valid.
+   std::atomic<Error*> error_;
++  std::atomic<uint64_t> needs_check_{0};
++  std::atomic<uint64_t> checked_{0};
+ 
+   NS::SharedPtr<MTL::SharedEvent> mtl_event_;
+ };
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 9c4fb848..76ed93b2 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -10,36 +10,45 @@
+ 
+ namespace mlx::core::fast {
+ 
++namespace {
++
++// Make the fallback a function of the inputs in argnums only, as the other
++// inputs such as integer indices have no gradient.
++auto select_argnums(
++    const std::function<std::vector<array>(std::vector<array>)>& fallback,
++    const std::vector<array>& primals,
++    const std::vector<int>& argnums) {
++  std::vector<array> args;
++  for (int i : argnums) {
++    args.push_back(primals[i]);
++  }
++  auto fun = [fallback, primals, argnums](const std::vector<array>& selected) {
++    auto inputs = primals;
++    for (int i = 0; i < argnums.size(); ++i) {
++      inputs[argnums[i]] = selected[i];
++    }
++    return fallback(std::move(inputs));
++  };
++  return std::make_pair(std::move(fun), std::move(args));
++}
++
++} // namespace
++
+ std::vector<array> Custom::vjp(
+     const std::vector<array>& primals,
+     const std::vector<array>& cotangents,
+     const std::vector<int>& argnums,
+     const std::vector<array>& outputs) {
+-  auto [_, vjps] = mlx::core::vjp(fallback_, primals, cotangents);
+-  std::vector<array> vjp_outs;
+-  for (int i = 0, j = 0; i < vjps.size(); ++i) {
+-    if (j < argnums.size() && i == argnums[j]) {
+-      vjp_outs.push_back(vjps[i]);
+-      j++;
+-    }
+-  }
+-  return vjp_outs;
++  auto [fun, args] = select_argnums(fallback_, primals, argnums);
++  return mlx::core::vjp(fun, args, cotangents).second;
+ }
+ 
+ std::vector<array> Custom::jvp(
+     const std::vector<array>& primals,
+     const std::vector<array>& tangents,
+     const std::vector<int>& argnums) {
+-  std::vector<array> all_tangents;
+-  for (int i = 0, j = 0; i < primals.size(); i++) {
+-    if (j < argnums.size() && i == argnums[j]) {
+-      all_tangents.emplace_back(tangents[j++]);
+-    } else {
+-      all_tangents.emplace_back(zeros_like(primals[i], stream()));
+-    }
+-  }
+-  auto [_, jvps] = mlx::core::jvp(fallback_, primals, all_tangents);
+-  return jvps;
++  auto [fun, args] = select_argnums(fallback_, primals, argnums);
++  return mlx::core::jvp(fun, args, tangents).second;
+ }
+ 
+ std::pair<std::vector<array>, std::vector<int>> Custom::vmap(
+diff --git a/python/tests/test_eval.py b/python/tests/test_eval.py
+index 1ea63208..db170f0e 100644
+--- a/python/tests/test_eval.py
++++ b/python/tests/test_eval.py
+@@ -255,6 +255,32 @@ class TestEval(mlx_tests.MLXTestCase):
+         self.assertTrue(mx.all(x == 6.0).item())
+         self.assertEqual((mx.ones((4,), stream=mx.cpu) + 1).sum().item(), 8.0)
+ 
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_cpu_error_raised_by_gpu_eval(self):
++        def check(feed_cpu):
++            x = mx.linalg.inv(mx.zeros((3, 3), stream=mx.cpu), stream=mx.cpu)
++            x = mx.add(x, 1.0, stream=mx.gpu)
++            outs = [x]
++            if feed_cpu:
++                outs.append(mx.add(x, 1.0, stream=mx.cpu))
++            for _ in range(4):
++                x = mx.add(x, 1.0, stream=mx.gpu)
++            with self.assertRaisesRegex(RuntimeError, "LU factorization"):
++                mx.eval(x, *outs)
++            try:
++                mx.synchronize(mx.cpu)
++            except RuntimeError:
++                pass
++            # Later GPU work does not see the error again
++            y = mx.exp(mx.zeros((2,), stream=mx.gpu), stream=mx.gpu)
++            self.assertEqual(y.sum(stream=mx.gpu).item(), 2.0)
++
++        check(False)
++        # Put the wait and the signals in different command buffers
++        with mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER=1):
++            check(False)
++            check(True)
++
+     def test_empty_outputs(self):
+         # Read each output on the CPU, so an output with no data fails
+         def check(outs):
+diff --git a/python/tests/test_fast.py b/python/tests/test_fast.py
+index 0b408b1f..ab23c6e8 100644
+--- a/python/tests/test_fast.py
++++ b/python/tests/test_fast.py
+@@ -630,6 +630,26 @@ class TestFast(mlx_tests.MLXTestCase):
+         self.assertEqual(g2.shape, logits.shape)
+         self.assertLess(mx.abs(g1 - g2).max().item(), 1e-6)
+ 
++    def test_cross_entropy_higher_order(self):
++        def ref(x, y):
++            score = mx.take_along_axis(x, mx.expand_dims(y, -1), -1).squeeze(-1)
++            return mx.logsumexp(x, axis=-1) - score
++
++        x = mx.random.normal(shape=(3, 5), key=mx.random.key(0))
++        y = mx.array([0, 4, 2])
++        v = mx.random.normal(shape=(3, 5), key=mx.random.key(1))
++
++        def hvp(f):
++            return mx.grad(lambda x: (mx.grad(lambda x: f(x, y).sum())(x) * v).sum())
++
++        expected = hvp(ref)(x)
++        out = hvp(mx.fast.cross_entropy)(x)
++        self.assertTrue(mx.allclose(out, expected, atol=1e-5))
++
++        expected = mx.jvp(lambda x: ref(x, y), [x], [v])[1][0]
++        out = mx.jvp(lambda x: mx.fast.cross_entropy(x, y), [x], [v])[1][0]
++        self.assertTrue(mx.allclose(out, expected, atol=1e-5))
++
+     @unittest.skipIf(not mx.is_available(mx.gpu), "No GPU available")
+     def test_cross_entropy_grad_non_contiguous(self):
+         B, L, V = 32, 129, 8192
