@@ -1,0 +1,424 @@
+diff --git a/mlx/backend/cpu/luf.cpp b/mlx/backend/cpu/luf.cpp
+index 46d36ee0..6b82d42d 100644
+--- a/mlx/backend/cpu/luf.cpp
++++ b/mlx/backend/cpu/luf.cpp
+@@ -30,7 +30,7 @@ void luf_impl(
+   auto strides = lu.strides();
+   strides[ndim - 1] = M;
+   strides[ndim - 2] = 1;
+-  lu.set_data(allocator::malloc(lu.nbytes()), lu.nbytes(), strides, flags);
++  lu.set_data(allocator::malloc(lu.nbytes()), lu.size(), strides, flags);
+   copy_cpu_inplace(
+       a,
+       lu,
+diff --git a/mlx/primitives.cpp b/mlx/primitives.cpp
+index 0fb760f9..5dca3060 100644
+--- a/mlx/primitives.cpp
++++ b/mlx/primitives.cpp
+@@ -798,6 +798,10 @@ std::vector<array> AsType::vjp(
+     throw std::invalid_argument(
+         "[astype] Type of cotangents does not match primal output type.");
+   }
++  // A cast from floating point to an integer or boolean type has no gradient.
++  if (issubdtype(primals[0].dtype(), inexact) && !issubdtype(dtype_, inexact)) {
++    return {zeros_like(primals[0], stream())};
++  }
+   return {astype(cotangents[0], primals[0].dtype(), stream())};
+ }
+ 
+@@ -805,6 +809,9 @@ std::vector<array> AsType::jvp(
+     const std::vector<array>& primals,
+     const std::vector<array>& tangents,
+     const std::vector<int>& argnums) {
++  if (issubdtype(primals[0].dtype(), inexact) && !issubdtype(dtype_, inexact)) {
++    return {zeros_like(primals[0], dtype_, stream())};
++  }
+   return {astype(tangents[0], dtype_, stream())};
+ }
+ 
+@@ -1530,14 +1537,12 @@ std::vector<array> Convolution::vjp(
+   auto group_transpose =
+       [this](const array& x, int group_dim, int ax_a, int ax_b) {
+         if (groups_ > 1) {
+-          auto shape = x.shape();
+           if (group_dim < 0) {
+-            group_dim += shape.size();
++            group_dim += x.ndim();
+           }
+-          shape.insert(shape.begin() + group_dim, groups_);
+-          shape[group_dim + 1] = shape[group_dim + 1] / groups_;
+-          auto x_trans = swapaxes(
+-              reshape(x, std::move(shape), stream()), ax_a, ax_b, stream());
++          auto x_split = unflatten(
++              x, group_dim, {groups_, x.shape(group_dim) / groups_}, stream());
++          auto x_trans = swapaxes(x_split, ax_a, ax_b, stream());
+           return flatten(x_trans, group_dim, group_dim + 1, stream());
+         } else {
+           return swapaxes(x, 0, -1, stream());
+@@ -1577,7 +1582,7 @@ std::vector<array> Convolution::vjp(
+     }
+     // Grads for weight
+     else if (a == 1) {
+-      if (in.shape(0) == 0) {
++      if (in.shape(0) == 0 || wt.size() == 0) {
+         grads.push_back(zeros_like(wt, stream()));
+         continue;
+       }
+@@ -3336,20 +3341,14 @@ std::vector<array> Select::jvp(
+ 
+   auto jvp_fun = [&](int i) {
+     int arg = argnums[i];
++    auto zero = array(0, tangents[i].dtype());
+ 
+     if (arg == 0) {
+       return zeros_like(primals[1], stream());
+     } else if (arg == 1) {
+-      return multiply(
+-          astype(primals[0], tangents[i].dtype(), stream()),
+-          tangents[i],
+-          stream());
++      return where(primals[0], tangents[i], zero, stream());
+     } else {
+-      return multiply(
+-          astype(
+-              logical_not(primals[0], stream()), tangents[i].dtype(), stream()),
+-          tangents[i],
+-          stream());
++      return where(primals[0], zero, tangents[i], stream());
+     }
+   };
+ 
+@@ -3368,23 +3367,17 @@ std::vector<array> Select::vjp(
+   assert(primals.size() == 3);
+   assert(cotangents.size() == 1);
+ 
++  // Select rather than multiply by the mask so a nan or inf in the
++  // cotangent does not leak into the branch that was not taken.
++  auto zero = array(0, cotangents[0].dtype());
+   std::vector<array> vjps;
+   for (auto arg : argnums) {
+     if (arg == 0) {
+       vjps.push_back(zeros_like(primals[0], stream()));
+     } else if (arg == 1) {
+-      vjps.push_back(multiply(
+-          astype(primals[0], cotangents[0].dtype(), stream()),
+-          cotangents[0],
+-          stream()));
++      vjps.push_back(where(primals[0], cotangents[0], zero, stream()));
+     } else if (arg == 2) {
+-      vjps.push_back(multiply(
+-          astype(
+-              logical_not(primals[0], stream()),
+-              cotangents[0].dtype(),
+-              stream()),
+-          cotangents[0],
+-          stream()));
++      vjps.push_back(where(primals[0], zero, cotangents[0], stream()));
+     }
+   }
+   return vjps;
+@@ -6023,11 +6016,11 @@ std::vector<array> Tanh::vjp(
+     const std::vector<array>& primals,
+     const std::vector<array>& cotangents,
+     const std::vector<int>& argnums,
+-    const std::vector<array>&) {
++    const std::vector<array>& outputs) {
+   // The vjp conjugates the jvp's multiplier (a no-op for real inputs).
+-  return {conjugate(
+-      jvp(primals, {conjugate(cotangents[0], stream())}, argnums)[0],
+-      stream())};
++  auto& y = outputs[0];
++  auto dy = subtract(array(1.0f, y.dtype()), square(y, stream()), stream());
++  return {multiply(cotangents[0], conjugate(dy, stream()), stream())};
+ }
+ 
+ std::vector<array> Tanh::jvp(
+@@ -6036,8 +6029,11 @@ std::vector<array> Tanh::jvp(
+     const std::vector<int>& argnums) {
+   assert(primals.size() == 1);
+   assert(argnums.size() == 1);
+-  array cosh_sq = square(cosh(primals[0], stream()), stream());
+-  return {divide(tangents[0], cosh_sq, stream())};
++  // Use 1 - tanh(x)^2 because cosh(x)^2 overflows for large |x| and makes
++  // the second derivative nan.
++  auto y = tanh(primals[0], stream());
++  auto dy = subtract(array(1.0f, y.dtype()), square(y, stream()), stream());
++  return {multiply(tangents[0], dy, stream())};
+ }
+ 
+ std::pair<std::vector<array>, std::vector<int>> Tanh::vmap(
+@@ -6511,6 +6507,59 @@ std::pair<std::vector<array>, std::vector<int>> Inverse::vmap(
+   return {{out}, {ax}};
+ }
+ 
++std::vector<array> LUF::vjp(
++    const std::vector<array>&,
++    const std::vector<array>& cotangents,
++    const std::vector<int>&,
++    const std::vector<array>& outputs) {
++  // For square a = l[row_idx] @ u the gradient is
++  // l^-T (tril(l^T gl, -1) + triu(gu u^T)) u^-T. The g2 terms add the rest.
++  auto s = stream();
++  auto& lu = outputs[0];
++  auto& cotan = cotangents[0];
++  int m = lu.shape(-2);
++  int n = lu.shape(-1);
++  int k = std::min(m, n);
++
++  auto block = [&](const array& x, int r0, int r1, int c0, int c1) {
++    Shape start(x.ndim(), 0);
++    auto stop = x.shape();
++    start[x.ndim() - 2] = r0;
++    stop[x.ndim() - 2] = r1;
++    start[x.ndim() - 1] = c0;
++    stop[x.ndim() - 1] = c1;
++    return slice(x, std::move(start), std::move(stop), s);
++  };
++  auto mT = [&](const array& x) { return swapaxes(x, -1, -2, s); };
++
++  auto l =
++      add(tril(block(lu, 0, m, 0, k), -1, s), eye(m, k, 0, lu.dtype(), s), s);
++  auto u = triu(block(lu, 0, k, 0, n), 0, s);
++  auto l1 = block(l, 0, k, 0, k);
++  auto u1 = block(u, 0, k, 0, k);
++  auto g1 = block(cotan, 0, k, 0, k);
++  auto g2 = n > k ? block(cotan, 0, m, k, n) : block(cotan, k, m, 0, n);
++
++  auto phi_l = matmul(mT(l1), tril(g1, -1, s), s);
++  auto phi_u = matmul(triu(g1, 0, s), mT(u1), s);
++  if (n > k) {
++    phi_l = subtract(phi_l, matmul(g2, mT(block(u, 0, k, k, n)), s), s);
++  } else if (m > k) {
++    phi_u = subtract(phi_u, matmul(mT(block(l, k, m, 0, k)), g2, s), s);
++  }
++  auto phi = add(tril(phi_l, -1, s), triu(phi_u, 0, s), s);
++
++  auto l1_inv_t = mT(linalg::tri_inv(l1, /* upper = */ false, s));
++  auto u1_inv_t = mT(linalg::tri_inv(u1, /* upper = */ true, s));
++  auto grad = matmul(matmul(l1_inv_t, phi, s), u1_inv_t, s);
++  if (n > k) {
++    grad = concatenate({grad, matmul(l1_inv_t, g2, s)}, -1, s);
++  } else if (m > k) {
++    grad = concatenate({grad, matmul(g2, u1_inv_t, s)}, -2, s);
++  }
++  return {take_along_axis(grad, expand_dims(outputs[2], -1, s), -2, s)};
++}
++
+ std::pair<std::vector<array>, std::vector<int>> View::vmap(
+     const std::vector<array>& inputs,
+     const std::vector<int>& axes) {
+diff --git a/mlx/primitives.h b/mlx/primitives.h
+index 70eb3394..9cc2d386 100644
+--- a/mlx/primitives.h
++++ b/mlx/primitives.h
+@@ -2651,6 +2651,12 @@ class LUF : public Primitive {
+   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+       override;
+ 
++  std::vector<array> vjp(
++      const std::vector<array>& primals,
++      const std::vector<array>& cotangents,
++      const std::vector<int>& argnums,
++      const std::vector<array>& outputs) override;
++
+   DEFINE_NAME(LUF)
+ };
+ 
+diff --git a/python/tests/test_autograd.py b/python/tests/test_autograd.py
+index a1e54216..e493c5a9 100644
+--- a/python/tests/test_autograd.py
++++ b/python/tests/test_autograd.py
+@@ -1938,6 +1938,57 @@ class TestAutograd(mlx_tests.MLXTestCase):
+                     gc.collect()
+                     self.assertIsNone(ref())
+ 
++    def test_astype_to_int_grad(self):
++        x = mx.array([1.5, 2.5, 3.5])
++
++        def fun(x):
++            return (x.astype(mx.int32).astype(mx.float32) * x).sum()
++
++        self.assertTrue(mx.array_equal(mx.grad(fun)(x), mx.array([1.0, 2.0, 3.0])))
++
++        def fun(x):
++            return (x.astype(mx.bool_).astype(mx.float32) * x).sum()
++
++        self.assertTrue(mx.array_equal(mx.grad(fun)(x), mx.ones(3)))
++
++        def jvp_fn(x, t):
++            return mx.jvp(lambda x: x.astype(mx.int32), [x], [t])[1][0]
++
++        jvp = jvp_fn(x, mx.ones(3))
++        self.assertEqual(jvp.dtype, mx.int32)
++        self.assertTrue(mx.array_equal(jvp, mx.zeros(3, mx.int32)))
++
++        jvp_fn = mx.compile(jvp_fn, shapeless=True)
++        jvp_fn(x, mx.ones(3))
++        jvp = jvp_fn(mx.ones(5), mx.ones(5))
++        self.assertTrue(mx.array_equal(jvp, mx.zeros(5, mx.int32)))
++
++    def test_where_grad_nan_cotangent(self):
++        cond = mx.array([True, False])
++        x = mx.array([1.0, 2.0])
++        y = mx.array([3.0, 4.0])
++        nan = mx.array([mx.nan, mx.nan])
++
++        _, (dx, dy) = mx.vjp(lambda x, y: mx.where(cond, x, y), [x, y], [nan])
++        expected = mx.array([mx.nan, 0.0])
++        self.assertTrue(mx.array_equal(dx, expected, equal_nan=True))
++        self.assertTrue(mx.array_equal(dy, expected[::-1], equal_nan=True))
++
++        _, (jvp,) = mx.jvp(lambda y: mx.where(cond, x, y), [y], [nan])
++        self.assertTrue(mx.array_equal(jvp, expected[::-1], equal_nan=True))
++
++    def test_tanh_second_derivative(self):
++        x = mx.array([-100.0, -30.0, -0.5, 0.0, 0.5, 30.0, 100.0])
++        t = np.tanh(np.array(x, dtype=np.float64))
++        expected = -2 * t * (1 - t**2)
++
++        grad_fn = mx.grad(lambda x: mx.tanh(x).sum())
++        d2 = mx.grad(lambda x: grad_fn(x).sum())(x)
++        self.assertTrue(np.allclose(d2, expected, atol=1e-6))
++
++        _, (d2,) = mx.jvp(grad_fn, [x], [mx.ones_like(x)])
++        self.assertTrue(np.allclose(d2, expected, atol=1e-6))
++
+ 
+ if __name__ == "__main__":
+     mlx_tests.MLXTestRunner()
+diff --git a/python/tests/test_conv.py b/python/tests/test_conv.py
+index c8bc86c9..a4dbb0e8 100644
+--- a/python/tests/test_conv.py
++++ b/python/tests/test_conv.py
+@@ -1793,6 +1793,31 @@ class TestConv(mlx_tests.MLXTestCase):
+                 expected = mx.broadcast_to(expected * channels, x.shape)
+                 self.assertEqualArray(dx, expected, atol=0, rtol=0)
+ 
++    def test_conv_grad_no_output_channels(self):
++        for x_shape, w_shape in [
++            ((2, 5, 3), (0, 3, 3)),
++            ((2, 5, 5, 3), (0, 3, 3, 3)),
++        ]:
++            x = mx.ones(x_shape)
++            w = mx.ones(w_shape)
++            grad_fn = mx.grad(lambda x, w: mx.conv_general(x, w).sum(), (0, 1))
++            dx, dw = grad_fn(x, w)
++            self.assertEqual(dw.shape, w.shape)
++            self.assertTrue(mx.array_equal(dx, mx.zeros_like(x)))
++
++    def test_shapeless_compile_grouped_conv_grad(self):
++        def loss(x, w):
++            return mx.conv2d(x, w, groups=2).sum()
++
++        grad_fn = mx.grad(loss, argnums=(0, 1))
++        compiled_grad_fn = mx.compile(grad_fn, shapeless=True)
++        w = mx.random.normal((4, 3, 3, 2))
++        for n in [2, 3, 0]:
++            x = mx.random.normal((n, 5, 5, 4))
++            for out, expected in zip(compiled_grad_fn(x, w), grad_fn(x, w)):
++                self.assertEqual(out.shape, expected.shape)
++                self.assertTrue(mx.allclose(out, expected, atol=1e-5))
++
+ 
+ if __name__ == "__main__":
+     mlx_tests.MLXTestRunner()
+diff --git a/python/tests/test_linalg.py b/python/tests/test_linalg.py
+index 12065835..11e7704b 100644
+--- a/python/tests/test_linalg.py
++++ b/python/tests/test_linalg.py
+@@ -671,6 +671,46 @@ class TestLinalg(mlx_tests.MLXTestCase):
+         U = mx.triu(LU)
+         self.assertTrue(mx.allclose(L @ U, a[perm, :]))
+ 
++    def test_lu_factor_vjp(self):
++        def fun(a, c):
++            return (c * mx.linalg.lu_factor(a)[0]).sum()
++
++        mx.random.seed(7)
++        with mx.stream(mx.cpu):
++            for shape in [(4, 4), (3, 5), (5, 3), (2, 4, 4)]:
++                a = mx.random.normal(shape).astype(mx.float64)
++                c = mx.random.normal(shape).astype(mx.float64)
++                grad = mx.grad(fun)(a, c)
++
++                # Central finite differences
++                expected = np.zeros(shape)
++                for idx in np.ndindex(*shape):
++                    e = np.zeros(shape)
++                    e[idx] = 1e-6
++                    e = mx.array(e, dtype=mx.float64)
++                    diff = fun(a + e, c) - fun(a - e, c)
++                    expected[idx] = diff.item() / 2e-6
++                self.assertTrue(np.allclose(grad, expected, atol=1e-6))
++
++            # Reconstructing a from the factors has an identity gradient
++            for shape in [(4, 4), (3, 5), (5, 3)]:
++                a = mx.random.normal(shape)
++                w = mx.random.normal(shape)
++
++                def fun(a):
++                    P, L, U = mx.linalg.lu(a)
++                    return (w * (L[mx.stop_gradient(P)] @ U)).sum()
++
++                self.assertTrue(mx.allclose(mx.grad(fun)(a), w, atol=1e-5))
++
++            # The det and slogdet of a large matrix use lu_factor
++            a = mx.random.normal((5, 5))
++            grad = mx.grad(mx.linalg.det)(a)
++            expected = mx.linalg.det(a) * mx.linalg.inv(a).T
++            self.assertTrue(mx.allclose(grad, expected, atol=1e-5))
++            grad = mx.grad(lambda a: mx.linalg.slogdet(a)[1])(a)
++            self.assertTrue(mx.allclose(grad, mx.linalg.inv(a).T, atol=1e-5))
++
+     def test_solve(self):
+         mx.random.seed(7)
+ 
+diff --git a/tests/autograd_tests.cpp b/tests/autograd_tests.cpp
+index b1cc5df7..d9b4e83e 100644
+--- a/tests/autograd_tests.cpp
++++ b/tests/autograd_tests.cpp
+@@ -385,15 +385,25 @@ TEST_CASE("test transform container reuse does not accumulate stale wrappers") {
+ TEST_CASE("test creation grads") {
+   // Test astype
+   {
+-    auto fn = [](array a) { return astype(a, int32); };
++    auto fn = [](array a) { return astype(a, float16); };
+     auto x = ones({4, 4}, float32);
+-    auto out = vjp(fn, x, full({4, 4}, 2, int32)).second;
++    auto out = vjp(fn, x, full({4, 4}, 2, float16)).second;
+     CHECK_EQ(out.dtype(), float32);
+     CHECK(array_equal(out, full({4, 4}, 2.0f)).item<bool>());
+ 
+     out = jvp(fn, x, full({4, 4}, 2, float32)).second;
++    CHECK_EQ(out.dtype(), float16);
++    CHECK(array_equal(out, full({4, 4}, 2, float16)).item<bool>());
++
++    // A cast to an integer type has no gradient
++    auto int_fn = [](array a) { return astype(a, int32); };
++    out = vjp(int_fn, x, full({4, 4}, 2, int32)).second;
++    CHECK_EQ(out.dtype(), float32);
++    CHECK(array_equal(out, zeros({4, 4})).item<bool>());
++
++    out = jvp(int_fn, x, full({4, 4}, 2, float32)).second;
+     CHECK_EQ(out.dtype(), int32);
+-    CHECK(array_equal(out, full({4, 4}, 2, int32)).item<bool>());
++    CHECK(array_equal(out, zeros({4, 4}, int32)).item<bool>());
+   }
+ 
+   // Test full
+diff --git a/tests/linalg_tests.cpp b/tests/linalg_tests.cpp
+index 9c2494df..757a424d 100644
+--- a/tests/linalg_tests.cpp
++++ b/tests/linalg_tests.cpp
+@@ -618,6 +618,11 @@ TEST_CASE("test lu") {
+   L = take_along_axis(out[1], expand_dims(out[0], -1), -2);
+   expected = matmul(L, out[2]);
+   CHECK(allclose(a, expected).item<bool>());
++
++  // The data size of the factors is in elements, not bytes
++  auto [lu, pivots] = linalg::lu_factor(a, Device::cpu);
++  eval(lu);
++  CHECK_EQ(lu.data_size(), lu.size());
+ }
+ 
+ TEST_CASE("test solve") {
