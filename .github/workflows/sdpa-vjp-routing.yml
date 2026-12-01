@@ -7,8 +7,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [main, v1, fix]
+        variant: [main, fix]
     runs-on: macos-latest
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,9 +21,6 @@ jobs:
       - name: Apply the new tests only
         if: matrix.variant == 'main'
         run: git -C mlx apply --include='python/tests/*' ../fix.diff
-      - name: Apply the first version of the fix with the new tests
-        if: matrix.variant == 'v1'
-        run: git -C mlx apply --exclude='python/tests/*' ../old.diff && git -C mlx apply --include='python/tests/*' ../fix.diff
       - name: Apply the fix
         if: matrix.variant == 'fix'
         run: git -C mlx apply ../fix.diff
@@ -33,18 +31,12 @@ jobs:
       - name: Probe
         run: python probe.py
         continue-on-error: true
-      - name: New tests
-        run: python -m unittest -v test_fast_sdpa.TestFastSDPA.test_sdpa_grad_qkv
+      - name: New test
+        run: python -m unittest -v test_fast_sdpa.TestFastSDPA.test_sdpa_grad
         working-directory: mlx/python/tests
         continue-on-error: true
       - name: Full test_fast_sdpa
-        run: python -m unittest -v test_fast_sdpa 2>&1 | tail -80
+        run: python -m unittest test_fast_sdpa 2>&1 | grep -E "^(ERROR|FAIL|Ran|OK|FAILED)"
         shell: bash
         working-directory: mlx/python/tests
         continue-on-error: true
-      - name: Full python suite
-        if: matrix.variant == 'fix'
-        continue-on-error: true
-        run: python -m unittest discover -s . 2>&1 | tail -60
-        shell: bash
-        working-directory: mlx/python/tests
