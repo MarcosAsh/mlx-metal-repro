@@ -1,18 +1,8 @@
 diff --git a/mlx/backend/metal/scaled_dot_product_attention.cpp b/mlx/backend/metal/scaled_dot_product_attention.cpp
-index c554481c..471b4429 100644
+index c554481c..511832e2 100644
 --- a/mlx/backend/metal/scaled_dot_product_attention.cpp
 +++ b/mlx/backend/metal/scaled_dot_product_attention.cpp
-@@ -1197,6 +1197,9 @@ std::tuple<bool, std::string> has_fused_kernel(
-   if (output_logsumexp && window_size > 0) {
-     return {false, "window support for backward attention is NYI"};
-   }
-+  if (output_logsumexp && has_sinks) {
-+    return {false, "attention sinks support for backward attention is NYI"};
-+  }
- 
-   if (output_logsumexp && has_arr_mask) {
-     return {
-@@ -1990,6 +1993,10 @@ bool ScaledDotProductAttentionVJP::use_fallback(const array& q, Stream s) {
+@@ -1990,6 +1990,10 @@ bool ScaledDotProductAttentionVJP::use_fallback(const array& q, Stream s) {
    if (config::get("MLX_SDPA_VJP_FALLBACK", 0) != 0) {
      return true;
    }
@@ -23,6 +13,18 @@ index c554481c..471b4429 100644
    auto dt = q.dtype();
    return !(dt == float32 || dt == float16 || dt == bfloat16);
  }
+@@ -2000,11 +2004,6 @@ void ScaledDotProductAttentionVJP::eval_gpu(
+   auto& s = stream();
+   auto& d = metal::device(s.device);
+ 
+-  if (has_sinks_) {
+-    throw std::runtime_error(
+-        "[ScaledDotProductAttentionVJP] NYI: attention sinks");
+-  }
+-
+   // Return 0s if q or k is empty
+   if (inputs[0].size() == 0 || inputs[1].size() == 0) {
+     array zero(0, outputs[0].dtype());
 diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
 index 95902f7b..44c40cf0 100644
 --- a/python/tests/test_fast_sdpa.py
