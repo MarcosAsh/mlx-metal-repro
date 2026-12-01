@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [main, v1, fix]
+        variant: [fix]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

@@ -1,53 +1,133 @@
 diff --git a/mlx/fast.cpp b/mlx/fast.cpp
-index 9c4fb848..5c97405a 100644
+index 9c4fb848..dd9b98a8 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -10,12 +10,34 @@
- 
- namespace mlx::core::fast {
- 
-+namespace {
-+
-+// Indices have no gradient, so cut the trace at the inputs outside argnums.
-+auto stop_unselected(
-+    const std::function<std::vector<array>(std::vector<array>)>& fallback,
-+    const std::vector<int>& argnums,
-+    Stream s) {
-+  return [fallback, argnums, s](std::vector<array> inputs) {
-+    for (int i = 0, j = 0; i < inputs.size(); ++i) {
-+      if (j < argnums.size() && i == argnums[j]) {
-+        j++;
-+      } else {
-+        inputs[i] = stop_gradient(inputs[i], s);
-+      }
-+    }
-+    return fallback(std::move(inputs));
-+  };
-+}
-+
-+} // namespace
-+
- std::vector<array> Custom::vjp(
-     const std::vector<array>& primals,
+@@ -15,31 +15,15 @@ std::vector<array> Custom::vjp(
      const std::vector<array>& cotangents,
      const std::vector<int>& argnums,
      const std::vector<array>& outputs) {
 -  auto [_, vjps] = mlx::core::vjp(fallback_, primals, cotangents);
-+  auto fun = stop_unselected(fallback_, argnums, stream());
-+  auto [_, vjps] = mlx::core::vjp(fun, primals, cotangents);
-   std::vector<array> vjp_outs;
-   for (int i = 0, j = 0; i < vjps.size(); ++i) {
-     if (j < argnums.size() && i == argnums[j]) {
-@@ -38,7 +60,8 @@ std::vector<array> Custom::jvp(
-       all_tangents.emplace_back(zeros_like(primals[i], stream()));
-     }
-   }
--  auto [_, jvps] = mlx::core::jvp(fallback_, primals, all_tangents);
-+  auto fun = stop_unselected(fallback_, argnums, stream());
-+  auto [_, jvps] = mlx::core::jvp(fun, primals, all_tangents);
-   return jvps;
+-  std::vector<array> vjp_outs;
+-  for (int i = 0, j = 0; i < vjps.size(); ++i) {
+-    if (j < argnums.size() && i == argnums[j]) {
+-      vjp_outs.push_back(vjps[i]);
+-      j++;
+-    }
+-  }
+-  return vjp_outs;
++  // Indices have no gradient, so differentiate only the inputs in argnums
++  return mlx::core::vjp(fallback_, primals, cotangents, argnums).second;
  }
  
+ std::vector<array> Custom::jvp(
+     const std::vector<array>& primals,
+     const std::vector<array>& tangents,
+     const std::vector<int>& argnums) {
+-  std::vector<array> all_tangents;
+-  for (int i = 0, j = 0; i < primals.size(); i++) {
+-    if (j < argnums.size() && i == argnums[j]) {
+-      all_tangents.emplace_back(tangents[j++]);
+-    } else {
+-      all_tangents.emplace_back(zeros_like(primals[i], stream()));
+-    }
+-  }
+-  auto [_, jvps] = mlx::core::jvp(fallback_, primals, all_tangents);
+-  return jvps;
++  return mlx::core::jvp(fallback_, primals, tangents, argnums).second;
+ }
+ 
+ std::pair<std::vector<array>, std::vector<int>> Custom::vmap(
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index 4ac4027b..3486d7ee 100644
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -648,16 +648,17 @@ std::pair<array, array> vjp(
+ std::pair<std::vector<array>, std::vector<array>> jvp(
+     const std::function<std::vector<array>(const std::vector<array>&)>& fun,
+     const std::vector<array>& primals,
+-    const std::vector<array>& tangents) {
++    const std::vector<array>& tangents,
++    const std::vector<int>& argnums) {
+   // Set the global tracing flag.
+   detail::InTracing in_tracing{false, true};
+ 
+-  if (primals.size() != tangents.size()) {
++  if (argnums.size() != tangents.size()) {
+     throw std::invalid_argument(
+         "[jvp] Number of inputs does not match number of tangents.");
+   }
+-  for (int i = 0; i < primals.size(); ++i) {
+-    if (primals[i].shape() != tangents[i].shape()) {
++  for (int i = 0; i < argnums.size(); ++i) {
++    if (primals[argnums[i]].shape() != tangents[i].shape()) {
+       throw std::invalid_argument(
+           "[jvp] Input shape does not match shape of tangent.");
+     }
+@@ -676,9 +677,11 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
+   std::unordered_set<std::uintptr_t> calc_grad;
+   for (auto& primal : primals_) {
+     primal.set_tracer(false);
+-    calc_grad.insert(primal.id());
+     cache.insert(primal.id());
+   }
++  for (int i : argnums) {
++    calc_grad.insert(primals_[i].id());
++  }
+ 
+   std::vector<array> tape;
+ 
+@@ -719,8 +722,8 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
+   std::ranges::for_each(outputs, recurse);
+ 
+   std::unordered_map<std::uintptr_t, array> tan_map;
+-  for (int i = 0; i < primals_.size(); ++i) {
+-    tan_map.insert({primals_[i].id(), tangents[i]});
++  for (int i = 0; i < argnums.size(); ++i) {
++    tan_map.insert({primals_[argnums[i]].id(), tangents[i]});
+   }
+ 
+   for (auto& a : tape) {
+@@ -756,6 +759,15 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
+   return {outputs, jvps};
+ }
+ 
++std::pair<std::vector<array>, std::vector<array>> jvp(
++    const std::function<std::vector<array>(const std::vector<array>&)>& fun,
++    const std::vector<array>& primals,
++    const std::vector<array>& tangents) {
++  std::vector<int> argnums(primals.size());
++  std::iota(argnums.begin(), argnums.end(), 0);
++  return jvp(fun, primals, tangents, argnums);
++}
++
+ std::pair<array, array> jvp(
+     const std::function<array(const array&)>& fun,
+     const array& primal,
+diff --git a/mlx/transforms_impl.h b/mlx/transforms_impl.h
+index 2b4d058e..fa3c853e 100644
+--- a/mlx/transforms_impl.h
++++ b/mlx/transforms_impl.h
+@@ -107,3 +107,20 @@ inline bool retain_graph() {
+ }
+ 
+ } // namespace mlx::core::detail
++
++namespace mlx::core {
++
++// Trace every primal but differentiate only those in argnums.
++std::pair<std::vector<array>, std::vector<array>> vjp(
++    const std::function<std::vector<array>(const std::vector<array>&)>& fun,
++    const std::vector<array>& primals,
++    const std::vector<array>& cotangents,
++    const std::vector<int>& argnums);
++
++std::pair<std::vector<array>, std::vector<array>> jvp(
++    const std::function<std::vector<array>(const std::vector<array>&)>& fun,
++    const std::vector<array>& primals,
++    const std::vector<array>& tangents,
++    const std::vector<int>& argnums);
++
++} // namespace mlx::core
 diff --git a/python/tests/test_fast.py b/python/tests/test_fast.py
 index 3e1f6d8b..4195c0af 100644
 --- a/python/tests/test_fast.py
