@@ -1,159 +1,75 @@
-diff --git a/mlx/backend/metal/conv.cpp b/mlx/backend/metal/conv.cpp
-index 00495961..3165c883 100644
---- a/mlx/backend/metal/conv.cpp
-+++ b/mlx/backend/metal/conv.cpp
-@@ -49,12 +49,9 @@ inline int max_unfold_rows(metal::Device& d, size_t row_bytes, int total_rows) {
- }
- 
- inline auto winograd_padded_size(const MLXConvParams<2>& conv_params) {
--  int64_t pad_h = static_cast<int64_t>(conv_params.iS[0]) +
--      2 * static_cast<int64_t>(conv_params.pad[0]);
--  int64_t pad_w = static_cast<int64_t>(conv_params.iS[1]) +
--      2 * static_cast<int64_t>(conv_params.pad[1]);
--  int padded_h = safe_cast(6 * ceildiv(pad_h - 2, 6) + 2, "conv");
--  int padded_w = safe_cast(6 * ceildiv(pad_w - 2, 6) + 2, "conv");
-+  // pad has only the low padding, so size the buffer from the output tiles.
-+  int padded_h = safe_cast(6 * ceildiv(conv_params.oS[0], 6) + 2, "conv");
-+  int padded_w = safe_cast(6 * ceildiv(conv_params.oS[1], 6) + 2, "conv");
-   return std::make_tuple(padded_h, padded_w);
- }
- 
-@@ -1061,12 +1058,13 @@ void dispatch_conv_3D_gpu(
-         s, d, in, wt, out, conv_params, copies);
+diff --git a/mlx/backend/metal/scaled_dot_product_attention.cpp b/mlx/backend/metal/scaled_dot_product_attention.cpp
+index c554481c..ea3e852f 100644
+--- a/mlx/backend/metal/scaled_dot_product_attention.cpp
++++ b/mlx/backend/metal/scaled_dot_product_attention.cpp
+@@ -1197,6 +1197,9 @@ std::tuple<bool, std::string> has_fused_kernel(
+   if (output_logsumexp && window_size > 0) {
+     return {false, "window support for backward attention is NYI"};
    }
- 
--  // Decompose 3D conv to per-frame 2D convs
-+  // Decompose 3D conv to per-frame 2D convs, only with no depth padding.
-+  // pad has only the low padding, so check the output depth.
-   constexpr int kSmallKdLimit3D = 7;
-   if (is_idil_one && mod16_channels && conv_params.groups == 1 &&
-       conv_params.N == 1 && conv_params.wS[0] <= kSmallKdLimit3D &&
-       conv_params.str[0] == 1 && conv_params.kdil[0] == 1 &&
--      conv_params.pad[0] == 0) {
-+      conv_params.oS[0] == conv_params.iS[0] - conv_params.wS[0] + 1) {
-     return small_kd_conv_3D_gpu(s, d, in, wt, out, conv_params, copies);
-   }
- 
-diff --git a/mlx/primitives.cpp b/mlx/primitives.cpp
-index 09170c19..694c8c33 100644
---- a/mlx/primitives.cpp
-+++ b/mlx/primitives.cpp
-@@ -1530,14 +1530,12 @@ std::vector<array> Convolution::vjp(
-   auto group_transpose =
-       [this](const array& x, int group_dim, int ax_a, int ax_b) {
-         if (groups_ > 1) {
--          auto shape = x.shape();
-           if (group_dim < 0) {
--            group_dim += shape.size();
-+            group_dim += x.ndim();
-           }
--          shape.insert(shape.begin() + group_dim, groups_);
--          shape[group_dim + 1] = shape[group_dim + 1] / groups_;
--          auto x_trans = swapaxes(
--              reshape(x, std::move(shape), stream()), ax_a, ax_b, stream());
-+          auto x_split = unflatten(
-+              x, group_dim, {groups_, x.shape(group_dim) / groups_}, stream());
-+          auto x_trans = swapaxes(x_split, ax_a, ax_b, stream());
-           return flatten(x_trans, group_dim, group_dim + 1, stream());
-         } else {
-           return swapaxes(x, 0, -1, stream());
-@@ -1577,7 +1575,7 @@ std::vector<array> Convolution::vjp(
-     }
-     // Grads for weight
-     else if (a == 1) {
--      if (in.shape(0) == 0) {
-+      if (in.shape(0) == 0 || wt.size() == 0) {
-         grads.push_back(zeros_like(wt, stream()));
-         continue;
-       }
-diff --git a/python/tests/test_conv.py b/python/tests/test_conv.py
-index c8bc86c9..0a045a4b 100644
---- a/python/tests/test_conv.py
-+++ b/python/tests/test_conv.py
-@@ -1653,6 +1653,23 @@ class TestConv(mlx_tests.MLXTestCase):
-         for i in range(3):
-             self.assertTrue(np.array_equal(gemm[i], single[0]))
- 
-+    def test_conv2d_winograd_asymmetric_padding(self):
-+        # Large enough for Winograd. 68 - 2 is a multiple of 6, so any high
-+        # padding above the low padding needs one more tile.
-+        np.random.seed(0)
-+        x = mx.array(np.random.normal(size=(1, 68, 68, 32)).astype(np.float32))
-+        w = mx.array((np.random.normal(size=(224, 3, 3, 32)) * 0.05).astype(np.float32))
-+        for lo, hi in (
-+            ([0, 0], [1, 1]),
-+            ([0, 0], [0, 2]),
-+            ([1, 0], [2, 1]),
-+            ([2, 2], [0, 0]),
-+        ):
-+            with self.subTest(lo=lo, hi=hi):
-+                y = mx.conv_general(x, w, padding=(lo, hi))
-+                y_cpu = mx.conv_general(x, w, padding=(lo, hi), stream=mx.cpu)
-+                self.assertTrue(mx.allclose(y, y_cpu, atol=1e-3))
-+
-     def test_conv2d_large_filter_small_channels(self):
-         x = mx.random.normal(shape=(1, 181, 181, 1))
-         w = mx.random.normal(shape=(1, 182, 182, 1))
-@@ -1686,6 +1703,20 @@ class TestConv(mlx_tests.MLXTestCase):
-                     f"C{Cin}->{Cout} k{kd}{kh}{kw} flip={flip}",
-                 )
- 
-+        # Depth padding at the end must not read past the end of the input
-+        D, H, W, C, kd = 4, 4, 4, 16, 3
-+        size = D * H * W * C
-+        storage = mx.concatenate([mx.ones(size), mx.full((size,), float("nan"))])
-+        x = storage[:size].reshape(1, D, H, W, C)
-+        w = mx.ones((C, kd, 1, 1, C))
-+        for hi in (1, 2):
-+            y = mx.conv_general(x, w, padding=([0, 0, 0], [hi, 0, 0]))
-+            taps = [min(kd, D - t) for t in range(y.shape[1])]
-+            expected = C * mx.array(taps, dtype=mx.float32)
-+            self.assertEqualArray(
-+                y, mx.broadcast_to(expected[:, None, None, None], y.shape)
-+            )
-+
-     def test_grouped_conv_padding_stays_in_output(self):
-         # groups takes the direct CPU kernel. Padding taller than the output
-         # used to run the border loop past the buffer.
-@@ -1793,6 +1824,19 @@ class TestConv(mlx_tests.MLXTestCase):
-                 expected = mx.broadcast_to(expected * channels, x.shape)
-                 self.assertEqualArray(dx, expected, atol=0, rtol=0)
- 
-+    def test_shapeless_compile_grouped_conv_grad(self):
-+        def loss(x, w):
-+            return mx.conv2d(x, w, groups=2).sum()
-+
-+        grad_fn = mx.grad(loss, argnums=(0, 1))
-+        compiled_grad_fn = mx.compile(grad_fn, shapeless=True)
-+        w = mx.random.normal((4, 3, 3, 2))
-+        for n in [2, 3, 0]:
-+            x = mx.random.normal((n, 5, 5, 4))
-+            for out, expected in zip(compiled_grad_fn(x, w), grad_fn(x, w)):
-+                self.assertEqual(out.shape, expected.shape)
-+                self.assertTrue(mx.allclose(out, expected, atol=1e-5))
-+
- 
- if __name__ == "__main__":
-     mlx_tests.MLXTestRunner()
-diff --git a/tests/ops_tests.cpp b/tests/ops_tests.cpp
-index 4ff78610..0bc1e8c0 100644
---- a/tests/ops_tests.cpp
-+++ b/tests/ops_tests.cpp
-@@ -4546,6 +4546,17 @@ TEST_CASE("test conv empty batch weight gradients") {
-     CHECK_EQ(grad.dtype(), wt.dtype());
-     CHECK(array_equal(grad, zeros_like(wt)).item<bool>());
-   }
-+
-+  SUBCASE("no output channels") {
-+    auto in = ones({2, 5, 5, 3});
-+    auto wt = ones({0, 3, 3, 3});
-+    auto conv_w = [&](const std::vector<array>& primals) {
-+      return std::vector<array>{conv2d(in, primals[0])};
-+    };
-+    auto cotan = ones_like(conv_w({wt})[0]);
-+    auto grad = vjp(conv_w, {wt}, {cotan}).second[0];
-+    CHECK_EQ(grad.shape(), wt.shape());
++  if (output_logsumexp && has_sinks) {
++    return {false, "attention sinks support for backward attention is NYI"};
 +  }
- }
  
- TEST_CASE("test trace") {
+   if (output_logsumexp && has_arr_mask) {
+     return {
+@@ -1214,7 +1217,8 @@ std::tuple<bool, std::string> has_fused_kernel(
+   const int gqa_factor = num_query_heads / num_kv_heads;
+ 
+   std::ostringstream msg;
+-  if (query_sequence_length > 8) {
++  // The vector kernels do not output the logsumexp for the VJP
++  if (query_sequence_length > 8 || output_logsumexp) {
+     const bool supports_d512 = metal::is_nax_available() &&
+         (env::enable_tf32() || q.dtype() != float32);
+     const bool asymmetric = query_head_dim == 96 && value_head_dim == 64;
+@@ -1863,13 +1867,7 @@ void ScaledDotProductAttention::eval_gpu(
+   }
+ 
+   // We are in vector mode ie single query
+-  else if (q_pre.shape(2) <= 8) {
+-    if (outputs.size() > 1) {
+-      throw std::runtime_error(
+-          "[scaled_dot_product_attention] the vector kernels do not produce a "
+-          "logsumexp; the VJP path requires the full-attention kernel.");
+-    }
+-
++  else if (q_pre.shape(2) <= 8 && outputs.size() == 1) {
+     auto q_copy_unless = [](const array& arr) {
+       if (arr.flags().row_contiguous) {
+         return true;
+diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
+index 95902f7b..0d4f9f02 100644
+--- a/python/tests/test_fast_sdpa.py
++++ b/python/tests/test_fast_sdpa.py
+@@ -1351,6 +1351,31 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
+ 
+                 test_grad(loss_slow, loss_fast, [q, k, v])
+ 
++    def test_sdpa_grad_qkv(self):
++        # Only q, k and v gradients can take the fused VJP
++        mx.random.seed(0)
++        sinks = mx.random.normal(shape=(2,))
++        cases = product((64, 72), (1, 8, 16), (None, "causal"), (None, sinks))
++        for D, qL, mask, s in cases:
++            with self.subTest(D=D, qL=qL, mask=mask, sinks=s is not None):
++                q = mx.random.normal(shape=(1, 2, qL, D))
++                k = mx.random.normal(shape=(1, 2, 64, D))
++                v = mx.random.normal(shape=(1, 2, 64, D))
++                cotan = mx.random.normal(shape=(1, 2, qL, D))
++
++                def fast(q, k, v):
++                    return mx.fast.scaled_dot_product_attention(
++                        q, k, v, scale=D**-0.5, mask=mask, sinks=s
++                    )
++
++                def ref(q, k, v):
++                    return mlx_ref_attn(q, k, v, scale=D**-0.5, mask=mask, sinks=s)
++
++                _, grads = mx.vjp(fast, [q, k, v], [cotan])
++                _, expected = mx.vjp(ref, [q, k, v], [cotan])
++                for g, e in zip(grads, expected):
++                    self.assertTrue(mx.allclose(g, e, atol=1e-4, rtol=1e-4))
++
+     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+     def test_sdpa_grad_large_scores(self):
+         # The fused backward rebuilds P = exp(scale * S - lse) from the scores
