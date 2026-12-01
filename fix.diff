@@ -1,63 +1,30 @@
 diff --git a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
-index 72526d49..d9b53738 100644
+index 72526d49..9fb1c8ff 100644
 --- a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
 +++ b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
-@@ -520,8 +520,14 @@ template <
-     // Row max
-     Stile.template row_reduce<MaxOp>(new_max);
- 
--    // exp(Si - rowmax(Si))
--    Stile.template row_bin_op<ExpSubOp>(new_max);
-+    // exp(Si - rowmax(Si)), with zero weight in rows masked so far
-+    AccumType sub_max[kRowsPT];
-+    STEEL_PRAGMA_UNROLL
-+    for (short i = 0; i < kRowsPT; ++i) {
-+      sub_max[i] =
-+          (new_max[i] == Limits<AccumType>::finite_min) ? 0 : new_max[i];
-+    }
-+    Stile.template row_bin_op<ExpSubOp>(sub_max);
- 
-     // Factor exp(rowmax(Si) - rowmax(Si-1))
-     STEEL_PRAGMA_UNROLL
-@@ -585,8 +591,14 @@ template <
+@@ -585,8 +585,15 @@ template <
      loader_v.next();
    }
  
 -  // Normalize output
 -  Otile.template row_bin_op<DivOp>(sum_score);
-+  // Normalize output, rows with every key masked have a zero sum
-+  AccumType norm[kRowsPT];
++  // Normalize output, rows with every key masked give zeros
++  AccumType rcp[kRowsPT];
 +  STEEL_PRAGMA_UNROLL
 +  for (short i = 0; i < kRowsPT; ++i) {
-+    norm[i] =
-+        (max_score[i] == Limits<AccumType>::finite_min) ? 1 : sum_score[i];
++    rcp[i] = (max_score[i] == Limits<AccumType>::finite_min)
++        ? 0.f
++        : 1.f / sum_score[i];
 +  }
-+  Otile.template row_bin_op<DivOp>(norm);
++  Otile.template row_bin_op<MulOp>(rcp);
    threadgroup_barrier(mem_flags::mem_none);
  
    // Store the logsumexp for the backward pass
 diff --git a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
-index 6fab43ea..69161d88 100644
+index 6fab43ea..ba6964d6 100644
 --- a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
 +++ b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
-@@ -455,8 +455,14 @@ template <
-     // Row max
-     Stile.template row_reduce<MaxOp>(new_max);
- 
--    // exp(Si - rowmax(Si))
--    Stile.template row_bin_op<ExpSubOp>(new_max);
-+    // exp(Si - rowmax(Si)), with zero weight in rows masked so far
-+    metal::vec<AccumType, kRowsPT> sub_max;
-+    STEEL_PRAGMA_UNROLL
-+    for (short i = 0; i < kRowsPT; ++i) {
-+      sub_max[i] =
-+          (new_max[i] == Limits<AccumType>::finite_min) ? 0 : new_max[i];
-+    }
-+    Stile.template row_bin_op<ExpSubOp>(sub_max);
- 
-     // Factor exp(rowmax(Si) - rowmax(Si-1))
-     STEEL_PRAGMA_UNROLL
-@@ -528,7 +534,10 @@ template <
+@@ -528,7 +528,10 @@ template <
    metal::vec<AccumType, kRowsPT> rcp;
    STEEL_PRAGMA_UNROLL
    for (short i = 0; i < kRowsPT; ++i) {
@@ -69,24 +36,7 @@ index 6fab43ea..69161d88 100644
    }
  
    Otile.template row_bin_op<MulOp>(rcp);
-@@ -958,8 +967,15 @@ template <
-       new_max[i] = max_score[i];
-     }
- 
-+    // Rows masked so far get zero weight
-     Stile.template row_reduce<MaxOp>(new_max);
--    Stile.template row_bin_op<ExpSubOp>(new_max);
-+    metal::vec<AccumType, kRowsPT> sub_max;
-+    STEEL_PRAGMA_UNROLL
-+    for (short i = 0; i < kRowsPT; ++i) {
-+      sub_max[i] =
-+          (new_max[i] == Limits<AccumType>::finite_min) ? 0 : new_max[i];
-+    }
-+    Stile.template row_bin_op<ExpSubOp>(sub_max);
- 
-     STEEL_PRAGMA_UNROLL
-     for (short i = 0; i < kRowsPT; ++i) {
-@@ -1016,7 +1032,10 @@ template <
+@@ -1016,7 +1019,10 @@ template <
    metal::vec<AccumType, kRowsPT> rcp;
    STEEL_PRAGMA_UNROLL
    for (short i = 0; i < kRowsPT; ++i) {
@@ -99,43 +49,43 @@ index 6fab43ea..69161d88 100644
  
    if (save_lse && d_group == 0 && sn == 0) {
 diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
-index 95902f7b..9510ea63 100644
+index 95902f7b..c2c39ffe 100644
 --- a/python/tests/test_fast_sdpa.py
 +++ b/python/tests/test_fast_sdpa.py
-@@ -816,6 +816,36 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
-                     self.assertFalse(mx.any(mx.isnan(g)))
-                     self.assertEqual(mx.abs(g).max().item(), 0.0)
+@@ -1871,24 +1871,31 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
+             )
  
-+    def test_sdpa_fully_masked_row_full_kernel(self):
-+        # A fully masked row also gives zeros with 9 or more queries, where the
-+        # fused kernel pads the keys to its block size.
-+        mx.random.seed(0)
-+        shapes = ((9, 20), (20, 32), (64, 100), (16, 1024))
-+        tols = {mx.float32: 1e-4, mx.float16: 5e-3, mx.bfloat16: 2e-2}
-+        for D, (qL, kL), dtype in product((64, 128, 256), shapes, tols):
-+            q = mx.random.normal(shape=(1, 2, qL, D)).astype(dtype)
-+            k = mx.random.normal(shape=(1, 2, kL, D)).astype(dtype)
-+            v = mx.random.normal(shape=(1, 2, kL, D)).astype(dtype)
-+            scale = 1.0 / D**0.5
-+            keep = mx.ones((qL, kL), dtype=mx.bool_)
-+            keep[1] = False
-+            ref = mlx_ref_attn(
-+                q.astype(mx.float32),
-+                k.astype(mx.float32),
-+                v.astype(mx.float32),
-+                scale=scale,
-+                mask=keep,
-+            )
-+            ref[..., 1, :] = 0
-+            tol = tols[dtype]
-+            for mask in (keep, mx.where(keep, 0.0, -mx.inf).astype(dtype)):
-+                with self.subTest(D=D, qL=qL, kL=kL, dtype=dtype, mask=mask.dtype):
-+                    out = mx.fast.scaled_dot_product_attention(
-+                        q, k, v, scale=scale, mask=mask
-+                    )
-+                    self.assertTrue(mx.array_equal(out[..., 1, :], ref[..., 1, :]))
-+                    self.assertTrue(mx.allclose(out, ref, atol=tol, rtol=tol))
+     def test_sdpa_all_masked_row(self):
+-        for dt in (mx.float32, mx.float16, mx.bfloat16):
+-            q = mx.ones((1, 4, 1, 64), dtype=dt)
++        # qL=16 takes the full attention kernel on Metal
++        for dt, qL in product((mx.float32, mx.float16, mx.bfloat16), (1, 16)):
++            q = mx.ones((1, 4, qL, 64), dtype=dt)
+             k = mx.ones((1, 4, 8, 64), dtype=dt)
+             v = mx.ones((1, 4, 8, 64), dtype=dt)
+ 
+             # Additive -inf mask
+-            mask = mx.full((1, 1, 1, 8), float("-inf"), dtype=dt)
++            mask = mx.full((1, 1, qL, 8), float("-inf"), dtype=dt)
+             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125, mask=mask)
+-            expected = mx.zeros((1, 4, 1, 64), dtype=dt)
++            expected = mx.zeros((1, 4, qL, 64), dtype=dt)
+             self.assertTrue(mx.allclose(out, expected))
+ 
+             # Boolean False mask
+-            bool_mask = mx.zeros((1, 1, 1, 8), dtype=mx.bool_)
++            bool_mask = mx.zeros((1, 1, qL, 8), dtype=mx.bool_)
+             out_bool = mx.fast.scaled_dot_product_attention(
+                 q, k, v, scale=0.125, mask=bool_mask
+             )
+             self.assertTrue(mx.allclose(out_bool, expected))
+ 
++        # No keys
++        q = mx.ones((1, 4, 16, 64))
++        k = mx.ones((1, 4, 0, 64))
++        out = mx.fast.scaled_dot_product_attention(q, k, k, scale=0.125)
++        self.assertTrue(mx.array_equal(out, mx.zeros_like(out)))
 +
-     def test_sdpa_inf_score(self):
-         Lkv = 8
-         for D in [4, 128]:
+ 
+ if __name__ == "__main__":
+     mlx_tests.MLXTestRunner()

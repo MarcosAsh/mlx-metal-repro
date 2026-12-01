@@ -1,73 +1,88 @@
-# Fully masked rows on the full Steel kernel: normal and huge values
+# Fully masked rows on the full attention kernel (qL > 8)
 import mlx.core as mx
 
 print(mx.default_device(), mx.device_info().get("architecture"))
 mx.random.seed(0)
 
 
-def row_stats(a):
+def ref_attn(q, k, v, scale, keep):
+    q, k, v = (x.astype(mx.float32) for x in (q, k, v))
+    s = (q * scale) @ mx.swapaxes(k, -1, -2)
+    s = mx.where(keep, s, -mx.inf)
+    p = mx.softmax(s, axis=-1)
+    p = mx.where(mx.isnan(p), 0, p)
+    return p @ v
+
+
+def stats(a):
     a = a.astype(mx.float32)
-    return (
-        f"nan={mx.isnan(a).sum().item()} inf={mx.isinf(a).sum().item()} "
-        f"maxabs={mx.abs(mx.where(mx.isnan(a), 0, a)).max().item():.3g} "
-        f"zero={mx.all(a == 0).item()}"
-    )
+    nan = mx.isnan(a).sum().item()
+    inf = mx.isinf(a).sum().item()
+    zero = mx.all(a == 0).item()
+    return f"nan={nan} inf={inf} zero={zero}"
 
 
 qL = 16
+fails = 0
 for dtype in (mx.float32, mx.float16, mx.bfloat16):
-    for D in (64, 128, 256):
-        for kL in (32, 100, 1024):
-            q = mx.random.normal((1, 1, qL, D)).astype(dtype)
-            k = mx.random.normal((1, 1, kL, D)).astype(dtype)
-            v = mx.random.normal((1, 1, kL, D)).astype(dtype)
+    tol = {mx.float32: 1e-4, mx.float16: 5e-3, mx.bfloat16: 2e-2}[dtype]
+    for D in (64, 128):
+        for kL in (8, 20, 32, 100, 1024):
+            q = mx.random.normal((1, 2, qL, D)).astype(dtype)
+            k = mx.random.normal((1, 2, kL, D)).astype(dtype)
+            v = mx.random.normal((1, 2, kL, D)).astype(dtype)
             keep = mx.ones((qL, kL), dtype=mx.bool_)
             keep[1] = False
-            # Row 2 sees only the keys past the first block of 32
-            keep[2, :32] = False
-            if kL <= 32:
-                keep[2] = True
-            tag = f"{dtype} D={D} kL={kL}"
-            for big in (False, True):
-                vv = v
-                if big:
-                    if dtype == mx.float16:
-                        vv = mx.full(v.shape, 60000.0, dtype=dtype)
-                    else:
-                        vv = mx.full(v.shape, 2.0**126, dtype=dtype)
-                for mname, mask in (
-                    ("bool", keep),
-                    ("add", mx.where(keep, 0.0, -mx.inf).astype(dtype)),
-                ):
-                    try:
-                        out = mx.fast.scaled_dot_product_attention(
-                            q, k, vv, scale=D**-0.5, mask=mask
-                        )
-                        mx.eval(out)
-                        r1 = row_stats(out[0, 0, 1])
-                        r2 = row_stats(out[0, 0, 2])
-                        print(f"{tag} big={big} {mname}: row1 {r1} | row2 {r2}")
-                    except Exception as e:
-                        print(f"{tag} big={big} {mname}: {type(e).__name__}: {e}")
+            # Row 2 sees only keys after the first block
+            if kL > 32:
+                keep[2, :32] = False
+            # Row 3 sees only its first key
+            keep[3, 1:] = False
+            ref = ref_attn(q, k, v, D**-0.5, keep)
+            for mname, mask in (
+                ("bool", keep),
+                ("add", mx.where(keep, 0.0, -mx.inf).astype(dtype)),
+            ):
+                tag = f"{dtype} D={D} kL={kL} {mname}"
+                try:
+                    out = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=D**-0.5, mask=mask
+                    )
+                    row1_zero = mx.all(out[..., 1, :] == 0).item()
+                    err = mx.abs(out.astype(mx.float32) - ref).max().item()
+                    ok = row1_zero and err <= tol
+                    fails += not ok
+                    print(f"{'ok  ' if ok else 'FAIL'} {tag}: row1 zero={row1_zero} maxerr={err:.3g}")
+                except Exception as e:
+                    fails += 1
+                    print(f"FAIL {tag}: {type(e).__name__}: {e}")
 
-# Rough timing, main vs fix on the same runner class
-import time
+# No keys
+for D in (64, 128):
+    q = mx.random.normal((1, 2, qL, D))
+    k = mx.zeros((1, 2, 0, D))
+    out = mx.fast.scaled_dot_product_attention(q, k, k, scale=D**-0.5)
+    print(f"kL=0 qL={qL} D={D}: {stats(out)}")
 
-for dtype, mask_kind in ((mx.float16, None), (mx.float16, "bool"), (mx.float32, None)):
-    B, H, L, D = 1, 16, 2048, 128
-    q = mx.random.normal((B, H, L, D)).astype(dtype)
-    k = mx.random.normal((B, H, L, D)).astype(dtype)
-    v = mx.random.normal((B, H, L, D)).astype(dtype)
-    mask = None
-    if mask_kind == "bool":
-        mask = mx.random.uniform(shape=(L, L)) > 0.1
-    f = lambda: mx.fast.scaled_dot_product_attention(q, k, v, scale=D**-0.5, mask=mask)
-    for _ in range(5):
-        mx.eval(f())
-    times = []
-    for _ in range(5):
-        tic = time.perf_counter()
-        for _ in range(20):
-            mx.eval(f())
-        times.append((time.perf_counter() - tic) / 20 * 1e3)
-    print(f"bench {dtype} mask={mask_kind}: min {min(times):.3f} ms median {sorted(times)[2]:.3f} ms")
+# Huge values: rows 0 (no mask), 1 (fully masked), 2 (one key visible)
+print("huge V")
+for dtype in (mx.float32, mx.bfloat16, mx.float16):
+    big = 60000.0 if dtype == mx.float16 else 2.0**126
+    for kL in (8, 32, 100):
+        q = mx.random.normal((1, 1, qL, 64)).astype(dtype)
+        k = mx.random.normal((1, 1, kL, 64)).astype(dtype)
+        v = mx.full((1, 1, kL, 64), big, dtype=dtype)
+        keep = mx.ones((qL, kL), dtype=mx.bool_)
+        keep[1] = False
+        keep[2, 1:] = False
+        for mname, mask in (
+            ("bool", keep),
+            ("add", mx.where(keep, 0.0, -mx.inf).astype(dtype)),
+        ):
+            out = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=0.125, mask=mask
+            )
+            rows = " | ".join(f"row{i} {stats(out[0, 0, i])}" for i in range(3))
+            print(f"{dtype} kL={kL} {mname}: {rows}")
+
+print(f"probe failures: {fails}")

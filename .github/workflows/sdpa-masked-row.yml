@@ -3,12 +3,13 @@ on: [push, workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [main, v1, fix]
+  # The change is kernel-only, so one build serves main, v1 and the fix by
+  # swapping mlx.metallib between runs.
+  metal:
     runs-on: macos-latest
+    timeout-minutes: 240
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,34 +18,74 @@ jobs:
         with:
           python-version: "3.11"
       - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 6a4891e5
-      - name: Apply the new tests only
-        if: matrix.variant == 'main'
+      - run: pip install numpy setuptools "cmake>=3.25" typing_extensions
+      - name: Apply the new tests
         run: git -C mlx apply --include='python/tests/*' ../fix.diff
-      - name: Apply the first version of the fix with the new tests
-        if: matrix.variant == 'v1'
-        run: git -C mlx apply --exclude='python/tests/*' ../old.diff && git -C mlx apply --include='python/tests/*' ../fix.diff
-      - name: Apply the fix
-        if: matrix.variant == 'fix'
-        run: git -C mlx apply ../fix.diff
-      - run: git -C mlx diff --stat && git -C mlx rev-parse HEAD
-      - run: pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
-      - run: pip install dist/*.whl
-      - run: python -c "import mlx.core as mx, platform; print(mx.__version__, platform.platform(), mx.default_device(), mx.device_info())"
-      - name: Probe
-        run: python probe.py
-        continue-on-error: true
-      - name: New tests
-        run: python -m unittest -v test_fast_sdpa.TestFastSDPA.test_sdpa_fully_masked_row_full_kernel test_fast_sdpa.TestFastSDPA.test_sdpa_fully_masked_row
-        working-directory: mlx/python/tests
-        continue-on-error: true
+      - name: Build main
+        working-directory: mlx
+        run: |
+          python setup.py build_ext --inplace > ../build-main.log 2>&1 || (tail -80 ../build-main.log; exit 1)
+          lib=$(find python/mlx -name mlx.metallib)
+          echo "METALLIB=$PWD/$lib" >> $GITHUB_ENV
+          cp "$lib" $RUNNER_TEMP/main.metallib
+      - name: Build v1 (loop and epilogue)
+        working-directory: mlx
+        run: |
+          git apply --exclude='python/tests/*' ../old.diff
+          git diff --stat
+          python setup.py build_ext --inplace > ../build-v1.log 2>&1 || (tail -80 ../build-v1.log; exit 1)
+          cp "$METALLIB" $RUNNER_TEMP/v1.metallib
+          git checkout -- mlx
+      - name: Build fix (epilogue only)
+        working-directory: mlx
+        run: |
+          git apply --exclude='python/tests/*' ../fix.diff
+          git diff --stat
+          python setup.py build_ext --inplace > ../build-fix.log 2>&1 || (tail -80 ../build-fix.log; exit 1)
+          cp "$METALLIB" $RUNNER_TEMP/fix.metallib
+          shasum $RUNNER_TEMP/*.metallib
+      - run: PYTHONPATH=$PWD/mlx/python python -c "import mlx.core as mx, platform; print(mx.__file__, mx.__version__, platform.platform(), mx.default_device(), mx.device_info())"
+      - name: Probe and new test
+        shell: bash
+        run: |
+          export PYTHONPATH=$PWD/mlx/python
+          for var in main v1 fix; do
+            cp $RUNNER_TEMP/$var.metallib "$METALLIB"
+            echo "=============== $var probe"
+            python probe.py 2>&1 || true
+            echo "=============== $var test_sdpa_all_masked_row"
+            (cd mlx/python/tests && python -m unittest -v test_fast_sdpa.TestFastSDPA.test_sdpa_all_masked_row 2>&1) || true
+          done
+      - name: Interleaved benchmark
+        shell: bash
+        run: |
+          export PYTHONPATH=$PWD/mlx/python
+          for round in 1 2 3 4 5 6; do
+            order="main v1 fix"
+            if [ $((round % 2)) -eq 0 ]; then order="fix v1 main"; fi
+            for var in $order; do
+              cp $RUNNER_TEMP/$var.metallib "$METALLIB"
+              python bench.py $var | tee -a bench.log
+            done
+          done
+          python - <<'EOF'
+          import collections, statistics
+          r = collections.defaultdict(list)
+          for line in open("bench.log"):
+              _, var, cfg, med, _ = line.split()
+              r[(cfg, var)].append(float(med.split("=")[1]))
+          for cfg in sorted({c for c, _ in r}):
+              print(cfg, "  ".join(
+                  f"{v}: median {statistics.median(r[(cfg, v)]):.3f} ms "
+                  f"[{min(r[(cfg, v)]):.3f}-{max(r[(cfg, v)]):.3f}]"
+                  for v in ("main", "v1", "fix")))
+          EOF
       - name: Full test_fast_sdpa
-        run: python -m unittest -v test_fast_sdpa 2>&1 | tail -80
         shell: bash
-        working-directory: mlx/python/tests
-        continue-on-error: true
-      - name: Full python suite
-        if: matrix.variant == 'fix'
-        continue-on-error: true
-        run: python -m unittest discover -s . 2>&1 | tail -60
-        shell: bash
-        working-directory: mlx/python/tests
+        run: |
+          export PYTHONPATH=$PWD/mlx/python
+          for var in main fix; do
+            cp $RUNNER_TEMP/$var.metallib "$METALLIB"
+            echo "=============== $var"
+            (cd mlx/python/tests && python -m unittest test_fast_sdpa 2>&1 | grep -E "^(ERROR|FAIL|Ran|OK|FAILED)") || true
+          done
