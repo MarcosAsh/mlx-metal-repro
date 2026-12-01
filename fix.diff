@@ -1,8 +1,18 @@
 diff --git a/mlx/backend/metal/scaled_dot_product_attention.cpp b/mlx/backend/metal/scaled_dot_product_attention.cpp
-index c554481c..ea3e852f 100644
+index c554481c..8d81bf7c 100644
 --- a/mlx/backend/metal/scaled_dot_product_attention.cpp
 +++ b/mlx/backend/metal/scaled_dot_product_attention.cpp
-@@ -1197,6 +1197,9 @@ std::tuple<bool, std::string> has_fused_kernel(
+@@ -1187,6 +1187,9 @@ std::tuple<bool, std::string> has_fused_kernel(
+   if (s.device != Device::gpu) {
+     return {false, "the fused kernels require a GPU (Metal) stream."};
+   }
++  if (k.shape(2) == 0) {
++    return {false, "the fused kernels require at least one key."};
++  }
+ 
+   if (window_size > 0 && q.shape(2) > 8 && q.shape(2) > k.shape(2)) {
+     return {
+@@ -1197,6 +1200,9 @@ std::tuple<bool, std::string> has_fused_kernel(
    if (output_logsumexp && window_size > 0) {
      return {false, "window support for backward attention is NYI"};
    }
@@ -12,7 +22,7 @@ index c554481c..ea3e852f 100644
  
    if (output_logsumexp && has_arr_mask) {
      return {
-@@ -1214,7 +1217,8 @@ std::tuple<bool, std::string> has_fused_kernel(
+@@ -1214,7 +1220,8 @@ std::tuple<bool, std::string> has_fused_kernel(
    const int gqa_factor = num_query_heads / num_kv_heads;
  
    std::ostringstream msg;
@@ -22,7 +32,7 @@ index c554481c..ea3e852f 100644
      const bool supports_d512 = metal::is_nax_available() &&
          (env::enable_tf32() || q.dtype() != float32);
      const bool asymmetric = query_head_dim == 96 && value_head_dim == 64;
-@@ -1863,13 +1867,7 @@ void ScaledDotProductAttention::eval_gpu(
+@@ -1863,13 +1870,7 @@ void ScaledDotProductAttention::eval_gpu(
    }
  
    // We are in vector mode ie single query
@@ -38,10 +48,10 @@ index c554481c..ea3e852f 100644
        if (arr.flags().row_contiguous) {
          return true;
 diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
-index 95902f7b..0d4f9f02 100644
+index 95902f7b..74437329 100644
 --- a/python/tests/test_fast_sdpa.py
 +++ b/python/tests/test_fast_sdpa.py
-@@ -1351,6 +1351,31 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
+@@ -1351,6 +1351,33 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
  
                  test_grad(loss_slow, loss_fast, [q, k, v])
  
@@ -49,12 +59,14 @@ index 95902f7b..0d4f9f02 100644
 +        # Only q, k and v gradients can take the fused VJP
 +        mx.random.seed(0)
 +        sinks = mx.random.normal(shape=(2,))
-+        cases = product((64, 72), (1, 8, 16), (None, "causal"), (None, sinks))
-+        for D, qL, mask, s in cases:
-+            with self.subTest(D=D, qL=qL, mask=mask, sinks=s is not None):
++        cases = product((64, 72), (1, 8, 16), (64, 0), (None, "causal"), (None, sinks))
++        for D, qL, kL, mask, s in cases:
++            if kL == 0 and mask == "causal":
++                continue
++            with self.subTest(D=D, qL=qL, kL=kL, mask=mask, sinks=s is not None):
 +                q = mx.random.normal(shape=(1, 2, qL, D))
-+                k = mx.random.normal(shape=(1, 2, 64, D))
-+                v = mx.random.normal(shape=(1, 2, 64, D))
++                k = mx.random.normal(shape=(1, 2, kL, D))
++                v = mx.random.normal(shape=(1, 2, kL, D))
 +                cotan = mx.random.normal(shape=(1, 2, qL, D))
 +
 +                def fast(q, k, v):
@@ -65,9 +77,9 @@ index 95902f7b..0d4f9f02 100644
 +                def ref(q, k, v):
 +                    return mlx_ref_attn(q, k, v, scale=D**-0.5, mask=mask, sinks=s)
 +
-+                _, grads = mx.vjp(fast, [q, k, v], [cotan])
-+                _, expected = mx.vjp(ref, [q, k, v], [cotan])
-+                for g, e in zip(grads, expected):
++                outs, grads = mx.vjp(fast, [q, k, v], [cotan])
++                expected_outs, expected = mx.vjp(ref, [q, k, v], [cotan])
++                for g, e in zip(outs + grads, expected_outs + expected):
 +                    self.assertTrue(mx.allclose(g, e, atol=1e-4, rtol=1e-4))
 +
      @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
