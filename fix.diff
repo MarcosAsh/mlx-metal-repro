@@ -1,87 +1,243 @@
-diff --git a/mlx/backend/metal/scaled_dot_product_attention.cpp b/mlx/backend/metal/scaled_dot_product_attention.cpp
-index c554481c..8d81bf7c 100644
---- a/mlx/backend/metal/scaled_dot_product_attention.cpp
-+++ b/mlx/backend/metal/scaled_dot_product_attention.cpp
-@@ -1187,6 +1187,9 @@ std::tuple<bool, std::string> has_fused_kernel(
-   if (s.device != Device::gpu) {
-     return {false, "the fused kernels require a GPU (Metal) stream."};
-   }
-+  if (k.shape(2) == 0) {
-+    return {false, "the fused kernels require at least one key."};
+diff --git a/mlx/backend/cpu/gemms/bnns.cpp b/mlx/backend/cpu/gemms/bnns.cpp
+index 45c2a107..969eb106 100644
+--- a/mlx/backend/cpu/gemms/bnns.cpp
++++ b/mlx/backend/cpu/gemms/bnns.cpp
+@@ -4,6 +4,7 @@
+ #include "mlx/array.h"
+ #include "mlx/backend/common/utils.h"
+ #include "mlx/backend/cpu/gemm.h"
++#include "mlx/backend/cpu/gemms/simd_gemm.h"
+ #include "mlx/dtype.h"
+ 
+ namespace mlx::core {
+@@ -193,6 +194,27 @@ void matmul<bfloat16_t>(
+     const Strides& a_strides,
+     const Shape& b_shape,
+     const Strides& b_strides) {
++  // Accelerate BNNS crashes on a transposed bfloat16 lhs with M == 2
++  // (seen on macOS 26.2 and 26.7.2).
++  if (a_transposed && a_shape[a_shape.size() - 2] == 2) {
++    simd_gemm_batched<bfloat16_t, float>(
++        a,
++        b,
++        out,
++        a_transposed,
++        b_transposed,
++        lda,
++        ldb,
++        ldc,
++        alpha,
++        beta,
++        batch_size,
++        a_shape,
++        a_strides,
++        b_shape,
++        b_strides);
++    return;
 +  }
+   matmul_bnns(
+       a,
+       b,
+diff --git a/mlx/backend/cpu/gemms/simd_bf16.cpp b/mlx/backend/cpu/gemms/simd_bf16.cpp
+index f64456dc..f18040e9 100644
+--- a/mlx/backend/cpu/gemms/simd_bf16.cpp
++++ b/mlx/backend/cpu/gemms/simd_bf16.cpp
+@@ -1,6 +1,5 @@
+ // Copyright © 2025 Apple Inc.
  
-   if (window_size > 0 && q.shape(2) > 8 && q.shape(2) > k.shape(2)) {
-     return {
-@@ -1197,6 +1200,9 @@ std::tuple<bool, std::string> has_fused_kernel(
-   if (output_logsumexp && window_size > 0) {
-     return {false, "window support for backward attention is NYI"};
+-#include "mlx/backend/common/utils.h"
+ #include "mlx/backend/cpu/gemm.h"
+ #include "mlx/backend/cpu/gemms/simd_gemm.h"
+ 
+@@ -23,26 +22,22 @@ void matmul<bfloat16_t>(
+     const Strides& a_strides,
+     const Shape& b_shape,
+     const Strides& b_strides) {
+-  auto ndim = a_shape.size();
+-  size_t M = a_shape[ndim - 2];
+-  size_t N = b_shape[ndim - 1];
+-  size_t K = a_shape[ndim - 1];
+-  for (int i = 0; i < batch_size; ++i) {
+-    simd_gemm<bfloat16_t, float>(
+-        a + elem_to_loc(M * K * i, a_shape, a_strides),
+-        b + elem_to_loc(K * N * i, b_shape, b_strides),
+-        out + M * N * i,
+-        a_transposed,
+-        b_transposed,
+-        M,
+-        N,
+-        K,
+-        lda,
+-        ldb,
+-        ldc,
+-        alpha,
+-        beta);
+-  }
++  simd_gemm_batched<bfloat16_t, float>(
++      a,
++      b,
++      out,
++      a_transposed,
++      b_transposed,
++      lda,
++      ldb,
++      ldc,
++      alpha,
++      beta,
++      batch_size,
++      a_shape,
++      a_strides,
++      b_shape,
++      b_strides);
+ }
+ 
+ } // namespace mlx::core
+diff --git a/mlx/backend/cpu/gemms/simd_fp16.cpp b/mlx/backend/cpu/gemms/simd_fp16.cpp
+index f74f062b..e39ea708 100644
+--- a/mlx/backend/cpu/gemms/simd_fp16.cpp
++++ b/mlx/backend/cpu/gemms/simd_fp16.cpp
+@@ -1,6 +1,5 @@
+ // Copyright © 2025 Apple Inc.
+ 
+-#include "mlx/backend/common/utils.h"
+ #include "mlx/backend/cpu/gemm.h"
+ #include "mlx/backend/cpu/gemms/simd_gemm.h"
+ 
+@@ -23,26 +22,22 @@ void matmul<float16_t>(
+     const Strides& a_strides,
+     const Shape& b_shape,
+     const Strides& b_strides) {
+-  auto ndim = a_shape.size();
+-  size_t M = a_shape[ndim - 2];
+-  size_t N = b_shape[ndim - 1];
+-  size_t K = a_shape[ndim - 1];
+-  for (int i = 0; i < batch_size; ++i) {
+-    simd_gemm<float16_t, float>(
+-        a + elem_to_loc(M * K * i, a_shape, a_strides),
+-        b + elem_to_loc(K * N * i, b_shape, b_strides),
+-        out + M * N * i,
+-        a_transposed,
+-        b_transposed,
+-        M,
+-        N,
+-        K,
+-        lda,
+-        ldb,
+-        ldc,
+-        alpha,
+-        beta);
+-  }
++  simd_gemm_batched<float16_t, float>(
++      a,
++      b,
++      out,
++      a_transposed,
++      b_transposed,
++      lda,
++      ldb,
++      ldc,
++      alpha,
++      beta,
++      batch_size,
++      a_shape,
++      a_strides,
++      b_shape,
++      b_strides);
+ }
+ 
+ } // namespace mlx::core
+diff --git a/mlx/backend/cpu/gemms/simd_gemm.h b/mlx/backend/cpu/gemms/simd_gemm.h
+index b1a2ec3f..024dedaf 100644
+--- a/mlx/backend/cpu/gemms/simd_gemm.h
++++ b/mlx/backend/cpu/gemms/simd_gemm.h
+@@ -1,6 +1,7 @@
+ // Copyright © 2025 Apple Inc.
+ #pragma once
+ 
++#include "mlx/backend/common/utils.h"
+ #include "mlx/backend/cpu/simd/simd.h"
+ 
+ namespace mlx::core {
+@@ -140,4 +141,44 @@ void simd_gemm(
    }
-+  if (output_logsumexp && has_sinks) {
-+    return {false, "attention sinks support for backward attention is NYI"};
+ }
+ 
++// Batched simd_gemm for operands with arbitrary batch strides.
++template <typename T, typename AccT>
++void simd_gemm_batched(
++    const T* a,
++    const T* b,
++    T* c,
++    bool a_trans,
++    bool b_trans,
++    size_t lda,
++    size_t ldb,
++    size_t ldc,
++    float alpha,
++    float beta,
++    size_t batch_size,
++    const Shape& a_shape,
++    const Strides& a_strides,
++    const Shape& b_shape,
++    const Strides& b_strides) {
++  auto ndim = a_shape.size();
++  size_t M = a_shape[ndim - 2];
++  size_t N = b_shape[ndim - 1];
++  size_t K = a_shape[ndim - 1];
++  for (size_t i = 0; i < batch_size; ++i) {
++    simd_gemm<T, AccT>(
++        a + elem_to_loc(M * K * i, a_shape, a_strides),
++        b + elem_to_loc(K * N * i, b_shape, b_strides),
++        c + M * N * i,
++        a_trans,
++        b_trans,
++        M,
++        N,
++        K,
++        lda,
++        ldb,
++        ldc,
++        alpha,
++        beta);
 +  }
- 
-   if (output_logsumexp && has_arr_mask) {
-     return {
-@@ -1214,7 +1220,8 @@ std::tuple<bool, std::string> has_fused_kernel(
-   const int gqa_factor = num_query_heads / num_kv_heads;
- 
-   std::ostringstream msg;
--  if (query_sequence_length > 8) {
-+  // The vector kernels do not output the logsumexp for the VJP
-+  if (query_sequence_length > 8 || output_logsumexp) {
-     const bool supports_d512 = metal::is_nax_available() &&
-         (env::enable_tf32() || q.dtype() != float32);
-     const bool asymmetric = query_head_dim == 96 && value_head_dim == 64;
-@@ -1863,13 +1870,7 @@ void ScaledDotProductAttention::eval_gpu(
-   }
- 
-   // We are in vector mode ie single query
--  else if (q_pre.shape(2) <= 8) {
--    if (outputs.size() > 1) {
--      throw std::runtime_error(
--          "[scaled_dot_product_attention] the vector kernels do not produce a "
--          "logsumexp; the VJP path requires the full-attention kernel.");
--    }
--
-+  else if (q_pre.shape(2) <= 8 && outputs.size() == 1) {
-     auto q_copy_unless = [](const array& arr) {
-       if (arr.flags().row_contiguous) {
-         return true;
-diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
-index 95902f7b..74437329 100644
---- a/python/tests/test_fast_sdpa.py
-+++ b/python/tests/test_fast_sdpa.py
-@@ -1351,6 +1351,33 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
- 
-                 test_grad(loss_slow, loss_fast, [q, k, v])
- 
-+    def test_sdpa_grad_qkv(self):
-+        # Only q, k and v gradients can take the fused VJP
-+        mx.random.seed(0)
-+        sinks = mx.random.normal(shape=(2,))
-+        cases = product((64, 72), (1, 8, 16), (64, 0), (None, "causal"), (None, sinks))
-+        for D, qL, kL, mask, s in cases:
-+            if kL == 0 and mask == "causal":
-+                continue
-+            with self.subTest(D=D, qL=qL, kL=kL, mask=mask, sinks=s is not None):
-+                q = mx.random.normal(shape=(1, 2, qL, D))
-+                k = mx.random.normal(shape=(1, 2, kL, D))
-+                v = mx.random.normal(shape=(1, 2, kL, D))
-+                cotan = mx.random.normal(shape=(1, 2, qL, D))
++}
 +
-+                def fast(q, k, v):
-+                    return mx.fast.scaled_dot_product_attention(
-+                        q, k, v, scale=D**-0.5, mask=mask, sinks=s
+ } // namespace mlx::core
+diff --git a/python/tests/test_blas.py b/python/tests/test_blas.py
+index 53f846b8..f2a0e5b5 100644
+--- a/python/tests/test_blas.py
++++ b/python/tests/test_blas.py
+@@ -973,6 +973,33 @@ class TestBlas(mlx_tests.MLXTestCase):
+                         ref_c = 0.5 * ref + 2.0 * c_r
+                         self.assertTrue(np.allclose(out, ref_c, 1e-2, 0.125 * scale))
+ 
++    def test_half_matmul_transposed(self):
++        # BNNS on macOS crashes on a transposed bfloat16 lhs with two rows
++        np.random.seed(0)
++        for dtype in (mx.float16, mx.bfloat16):
++            for a_batch, b_batch, M, K, N in [
++                ((), (), 2, 2, 8),
++                ((), (), 2, 8, 2),
++                ((3,), (3,), 2, 5, 4),
++                ((1,), (3,), 2, 5, 4),
++                ((3,), (1,), 2, 5, 4),
++                ((), (), 3, 5, 7),
++            ]:
++                a = mx.array(np.random.normal(size=(*a_batch, K, M))).astype(dtype)
++                a = mx.swapaxes(a, -1, -2)
++                b = mx.array(np.random.normal(size=(*b_batch, K, N))).astype(dtype)
++                c = mx.array(np.random.normal(size=(N,))).astype(dtype)
++                a_r, b_r, c_r = (np.array(x.astype(mx.float32)) for x in (a, b, c))
++                shape = (a_batch, b_batch, M, K, N)
++                with self.subTest(dtype=str(dtype), shape=shape):
++                    out = mx.matmul(a, b).astype(mx.float32)
++                    self.assertTrue(np.allclose(out, a_r @ b_r, 1e-2, 1e-2))
++                    out = mx.addmm(c, a, b, 0.5, 2.0)
++                    ref = 0.5 * (a_r @ b_r) + 2.0 * c_r
++                    self.assertTrue(
++                        np.allclose(out.astype(mx.float32), ref, 1e-2, 2e-2)
 +                    )
 +
-+                def ref(q, k, v):
-+                    return mlx_ref_attn(q, k, v, scale=D**-0.5, mask=mask, sinks=s)
-+
-+                outs, grads = mx.vjp(fast, [q, k, v], [cotan])
-+                expected_outs, expected = mx.vjp(ref, [q, k, v], [cotan])
-+                for g, e in zip(outs + grads, expected_outs + expected):
-+                    self.assertTrue(mx.allclose(g, e, atol=1e-4, rtol=1e-4))
-+
-     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
-     def test_sdpa_grad_large_scores(self):
-         # The fused backward rebuilds P = exp(scale * S - lse) from the scores
+     def test_matmul_large_output(self):
+         if not mx.cuda.is_available() or mx.default_device() == mx.cpu:
+             self.skipTest("CUDA only")
