@@ -1,0 +1,83 @@
+diff --git a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
+index 72526d49..37ab94ed 100644
+--- a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
++++ b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
+@@ -585,8 +585,15 @@ template <
+     loader_v.next();
+   }
+ 
+-  // Normalize output
+-  Otile.template row_bin_op<DivOp>(sum_score);
++  // Normalize output, and zero the rows with every key masked
++  AccumType norm[kRowsPT];
++  STEEL_PRAGMA_UNROLL
++  for (short i = 0; i < kRowsPT; ++i) {
++    norm[i] = (max_score[i] == Limits<AccumType>::finite_min)
++        ? Limits<AccumType>::max
++        : sum_score[i];
++  }
++  Otile.template row_bin_op<DivOp>(norm);
+   threadgroup_barrier(mem_flags::mem_none);
+ 
+   // Store the logsumexp for the backward pass
+diff --git a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
+index 6fab43ea..ba6964d6 100644
+--- a/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
++++ b/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
+@@ -528,7 +528,10 @@ template <
+   metal::vec<AccumType, kRowsPT> rcp;
+   STEEL_PRAGMA_UNROLL
+   for (short i = 0; i < kRowsPT; ++i) {
+-    rcp[i] = 1.f / sum_score[i];
++    // Rows with every key masked give zeros
++    rcp[i] = (max_score[i] == Limits<AccumType>::finite_min)
++        ? 0.f
++        : 1.f / sum_score[i];
+   }
+ 
+   Otile.template row_bin_op<MulOp>(rcp);
+@@ -1016,7 +1019,10 @@ template <
+   metal::vec<AccumType, kRowsPT> rcp;
+   STEEL_PRAGMA_UNROLL
+   for (short i = 0; i < kRowsPT; ++i) {
+-    rcp[i] = 1.f / sum_score[i];
++    // Rows with every key masked give zeros
++    rcp[i] = (max_score[i] == Limits<AccumType>::finite_min)
++        ? 0.f
++        : 1.f / sum_score[i];
+   }
+ 
+   if (save_lse && d_group == 0 && sn == 0) {
+diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
+index 95902f7b..8bbb2b41 100644
+--- a/python/tests/test_fast_sdpa.py
++++ b/python/tests/test_fast_sdpa.py
+@@ -816,6 +816,28 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
+                     self.assertFalse(mx.any(mx.isnan(g)))
+                     self.assertEqual(mx.abs(g).max().item(), 0.0)
+ 
++    def test_sdpa_fully_masked_row_full_kernel(self):
++        # A fully masked row also gives zeros with 9 or more queries, where the
++        # fused kernel pads the keys to its block size.
++        mx.random.seed(0)
++        shapes = ((9, 20), (20, 32), (64, 100), (16, 1024))
++        for D, (qL, kL) in product((64, 128), shapes):
++            q = mx.random.normal(shape=(1, 2, qL, D))
++            k = mx.random.normal(shape=(1, 2, kL, D))
++            v = mx.random.normal(shape=(1, 2, kL, D))
++            scale = 1.0 / D**0.5
++            keep = mx.ones((qL, kL), dtype=mx.bool_)
++            keep[1] = False
++            ref = mlx_ref_attn(q, k, v, scale=scale, mask=keep)
++            ref[..., 1, :] = 0
++            for mask in (keep, mx.where(keep, 0.0, -mx.inf)):
++                with self.subTest(D=D, qL=qL, kL=kL, mask=mask.dtype):
++                    out = mx.fast.scaled_dot_product_attention(
++                        q, k, v, scale=scale, mask=mask
++                    )
++                    self.assertTrue(mx.array_equal(out[..., 1, :], ref[..., 1, :]))
++                    self.assertTrue(mx.allclose(out, ref, atol=1e-4, rtol=1e-4))
++
+     def test_sdpa_inf_score(self):
+         Lkv = 8
+         for D in [4, 128]:
