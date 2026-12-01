@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [main, fix]
+        variant: [main, v1, fix]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,19 +19,20 @@ jobs:
       - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 6a4891e5
       - name: Apply the new tests only
         if: matrix.variant == 'main'
-        run: |
-          git -C mlx apply --include='python/tests/*' ../fix.diff
+        run: git -C mlx apply --include='python/tests/*' ../fix.diff
+      - name: Apply the first version of the fix
+        if: matrix.variant == 'v1'
+        run: git -C mlx apply ../old.diff
       - name: Apply the fix
-        if: matrix.variant != 'main'
+        if: matrix.variant == 'fix'
         run: git -C mlx apply ../fix.diff
       - run: git -C mlx diff --stat && git -C mlx rev-parse HEAD
       - run: pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
       - run: pip install dist/*.whl
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-${{ matrix.variant }}
-          path: dist/*.whl
       - run: python -c "import mlx.core as mx, platform; print(mx.__version__, platform.platform(), mx.default_device(), mx.device_info())"
+      - name: Probe
+        run: python probe.py
+        continue-on-error: true
       - name: New tests
         run: python -m unittest -v test_fast.TestFast.test_cross_entropy_higher_order
         working-directory: mlx/python/tests
@@ -42,6 +43,7 @@ jobs:
         working-directory: mlx/python/tests
         continue-on-error: true
       - name: Full python suite
+        if: matrix.variant == 'fix'
         continue-on-error: true
         run: python -m unittest discover -s . 2>&1 | tail -60
         shell: bash

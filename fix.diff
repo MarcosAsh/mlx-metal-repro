@@ -1,30 +1,28 @@
 diff --git a/mlx/fast.cpp b/mlx/fast.cpp
-index 9c4fb848..cdc86478 100644
+index 9c4fb848..5c97405a 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -10,36 +10,44 @@
+@@ -10,12 +10,34 @@
  
  namespace mlx::core::fast {
  
 +namespace {
 +
-+// Differentiate only the inputs in argnums, as indices have no gradient.
-+auto select_argnums(
++// Indices have no gradient, so cut the trace at the inputs outside argnums.
++auto stop_unselected(
 +    const std::function<std::vector<array>(std::vector<array>)>& fallback,
-+    const std::vector<array>& primals,
-+    const std::vector<int>& argnums) {
-+  std::vector<array> args;
-+  for (int i : argnums) {
-+    args.push_back(primals[i]);
-+  }
-+  auto fun = [fallback, primals, argnums](const std::vector<array>& selected) {
-+    auto inputs = primals;
-+    for (int i = 0; i < argnums.size(); ++i) {
-+      inputs[argnums[i]] = selected[i];
++    const std::vector<int>& argnums,
++    Stream s) {
++  return [fallback, argnums, s](std::vector<array> inputs) {
++    for (int i = 0, j = 0; i < inputs.size(); ++i) {
++      if (j < argnums.size() && i == argnums[j]) {
++        j++;
++      } else {
++        inputs[i] = stop_gradient(inputs[i], s);
++      }
 +    }
 +    return fallback(std::move(inputs));
 +  };
-+  return std::make_pair(std::move(fun), std::move(args));
 +}
 +
 +} // namespace
@@ -35,37 +33,21 @@ index 9c4fb848..cdc86478 100644
      const std::vector<int>& argnums,
      const std::vector<array>& outputs) {
 -  auto [_, vjps] = mlx::core::vjp(fallback_, primals, cotangents);
--  std::vector<array> vjp_outs;
--  for (int i = 0, j = 0; i < vjps.size(); ++i) {
--    if (j < argnums.size() && i == argnums[j]) {
--      vjp_outs.push_back(vjps[i]);
--      j++;
--    }
--  }
--  return vjp_outs;
-+  auto [fun, args] = select_argnums(fallback_, primals, argnums);
-+  return mlx::core::vjp(fun, args, cotangents).second;
- }
- 
- std::vector<array> Custom::jvp(
-     const std::vector<array>& primals,
-     const std::vector<array>& tangents,
-     const std::vector<int>& argnums) {
--  std::vector<array> all_tangents;
--  for (int i = 0, j = 0; i < primals.size(); i++) {
--    if (j < argnums.size() && i == argnums[j]) {
--      all_tangents.emplace_back(tangents[j++]);
--    } else {
--      all_tangents.emplace_back(zeros_like(primals[i], stream()));
--    }
--  }
++  auto fun = stop_unselected(fallback_, argnums, stream());
++  auto [_, vjps] = mlx::core::vjp(fun, primals, cotangents);
+   std::vector<array> vjp_outs;
+   for (int i = 0, j = 0; i < vjps.size(); ++i) {
+     if (j < argnums.size() && i == argnums[j]) {
+@@ -38,7 +60,8 @@ std::vector<array> Custom::jvp(
+       all_tangents.emplace_back(zeros_like(primals[i], stream()));
+     }
+   }
 -  auto [_, jvps] = mlx::core::jvp(fallback_, primals, all_tangents);
--  return jvps;
-+  auto [fun, args] = select_argnums(fallback_, primals, argnums);
-+  return mlx::core::jvp(fun, args, tangents).second;
++  auto fun = stop_unselected(fallback_, argnums, stream());
++  auto [_, jvps] = mlx::core::jvp(fun, primals, all_tangents);
+   return jvps;
  }
  
- std::pair<std::vector<array>, std::vector<int>> Custom::vmap(
 diff --git a/python/tests/test_fast.py b/python/tests/test_fast.py
 index 3e1f6d8b..4195c0af 100644
 --- a/python/tests/test_fast.py
