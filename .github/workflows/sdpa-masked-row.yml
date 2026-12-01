@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 6a4891e5
-      - run: pip install numpy setuptools "cmake>=3.25" typing_extensions
+      - run: pip install -U numpy "setuptools>=80" "cmake>=3.25" typing_extensions
       - name: Apply the new tests
         run: git -C mlx apply --include='python/tests/*' ../fix.diff
       - name: Build main
