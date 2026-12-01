@@ -49,24 +49,27 @@ index 6fab43ea..ba6964d6 100644
  
    if (save_lse && d_group == 0 && sn == 0) {
 diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
-index 95902f7b..c2c39ffe 100644
+index 95902f7b..ce062fd4 100644
 --- a/python/tests/test_fast_sdpa.py
 +++ b/python/tests/test_fast_sdpa.py
-@@ -1871,24 +1871,31 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
+@@ -1871,24 +1871,32 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
              )
  
      def test_sdpa_all_masked_row(self):
 -        for dt in (mx.float32, mx.float16, mx.bfloat16):
 -            q = mx.ones((1, 4, 1, 64), dtype=dt)
-+        # qL=16 takes the full attention kernel on Metal
-+        for dt, qL in product((mx.float32, mx.float16, mx.bfloat16), (1, 16)):
+-            k = mx.ones((1, 4, 8, 64), dtype=dt)
+-            v = mx.ones((1, 4, 8, 64), dtype=dt)
++        # qL=16 takes the full attention kernel on Metal, kL=8 a partial key block
++        dtypes = (mx.float32, mx.float16, mx.bfloat16)
++        for dt, qL, kL in product(dtypes, (1, 16), (8, 32)):
 +            q = mx.ones((1, 4, qL, 64), dtype=dt)
-             k = mx.ones((1, 4, 8, 64), dtype=dt)
-             v = mx.ones((1, 4, 8, 64), dtype=dt)
++            k = mx.ones((1, 4, kL, 64), dtype=dt)
++            v = mx.ones((1, 4, kL, 64), dtype=dt)
  
              # Additive -inf mask
 -            mask = mx.full((1, 1, 1, 8), float("-inf"), dtype=dt)
-+            mask = mx.full((1, 1, qL, 8), float("-inf"), dtype=dt)
++            mask = mx.full((1, 1, qL, kL), float("-inf"), dtype=dt)
              out = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125, mask=mask)
 -            expected = mx.zeros((1, 4, 1, 64), dtype=dt)
 +            expected = mx.zeros((1, 4, qL, 64), dtype=dt)
@@ -74,7 +77,7 @@ index 95902f7b..c2c39ffe 100644
  
              # Boolean False mask
 -            bool_mask = mx.zeros((1, 1, 1, 8), dtype=mx.bool_)
-+            bool_mask = mx.zeros((1, 1, qL, 8), dtype=mx.bool_)
++            bool_mask = mx.zeros((1, 1, qL, kL), dtype=mx.bool_)
              out_bool = mx.fast.scaled_dot_product_attention(
                  q, k, v, scale=0.125, mask=bool_mask
              )
