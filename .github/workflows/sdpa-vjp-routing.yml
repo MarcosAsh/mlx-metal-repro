@@ -20,9 +20,9 @@ jobs:
       - name: Apply the new tests only
         if: matrix.variant == 'main'
         run: git -C mlx apply --include='python/tests/*' ../fix.diff
-      - name: Apply the first version of the fix
+      - name: Apply the first version of the fix with the new tests
         if: matrix.variant == 'v1'
-        run: git -C mlx apply ../old.diff
+        run: git -C mlx apply --exclude='python/tests/*' ../old.diff && git -C mlx apply --include='python/tests/*' ../fix.diff
       - name: Apply the fix
         if: matrix.variant == 'fix'
         run: git -C mlx apply ../fix.diff
