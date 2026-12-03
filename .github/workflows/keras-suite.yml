@@ -1,0 +1,74 @@
+name: keras suite on Metal
+on:
+  push:
+    branches: [keras-mlx-release-1203]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [main, candidate]
+    runs-on: macos-latest
+    timeout-minutes: 150
+    env:
+      KERAS_HOME: ../keras-mlx/.github/workflows/config
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Checkout keras-mlx main
+        run: git clone https://github.com/keras-team/keras-mlx.git keras-mlx
+      - name: Merge the open release PRs
+        if: matrix.variant == 'candidate'
+        working-directory: ./keras-mlx
+        run: |
+          git config user.name ci && git config user.email ci@example.invalid
+          git merge --no-edit origin/kron-weak-scalars origin/dist-stop-agreement-main
+      - name: Checkout keras master
+        run: git clone --depth 1 https://github.com/keras-team/keras.git keras
+      - run: git -C keras-mlx log --oneline -8 && git -C keras rev-parse HEAD
+      - name: Install Python dependencies
+        run: |
+          pip install -r keras/requirements-common.txt
+          pip install -r keras-mlx/requirements.txt
+          pip install --no-deps "tf_keras==$(python -c 'import tensorflow as tf; print(tf.__version__.rsplit(".", 1)[0])').*"
+          pip uninstall -y xla-saved-model google-cloud-storage
+      - name: Install keras-mlx
+        working-directory: ./keras-mlx
+        run: |
+          pip install --no-deps -e .
+          pip uninstall -y keras
+      - name: Verify installation
+        id: verify
+        working-directory: ./keras
+        run: python -c "import keras, keras_mlx, mlx.core as mx, platform, os; assert keras.backend.backend() == 'mlx'; assert 'MLX_DISABLE_COMPILE' not in os.environ; assert mx.default_device() == mx.gpu, mx.default_device(); print(keras_mlx.__version__, mx.__version__, platform.platform(), mx.default_device())"
+      - name: Run Tests
+        working-directory: ./keras
+        run: |
+          set -o pipefail
+          pytest keras --ignore keras/src/applications | tee "$RUNNER_TEMP/pytest.log"
+      - name: Run the keras integration tests
+        if: ${{ !cancelled() && steps.verify.conclusion == 'success' }}
+        working-directory: ./keras
+        env:
+          KERAS_BACKEND_PACKAGES: ${{ github.workspace }}/keras-mlx
+        run: |
+          python -m pytest integration_tests/import_test.py
+          PYTHONPATH=. python integration_tests/numerical_test.py
+      - name: Run the keras-mlx tests
+        if: ${{ !cancelled() && steps.verify.conclusion == 'success' }}
+        working-directory: ./keras
+        run: python -m pytest ../keras-mlx/integration_tests
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.variant }}: keras-mlx $(git -C keras-mlx rev-parse --short HEAD), keras $(git -C keras rev-parse --short HEAD)"
+            echo '```'
+            tail -n 1 "$RUNNER_TEMP/pytest.log" 2>/dev/null || echo "no pytest.log"
+            grep -E '^(FAILED|ERROR) ' "$RUNNER_TEMP/pytest.log" 2>/dev/null | sed -E 's/ - .*$//' | head -n 80 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
