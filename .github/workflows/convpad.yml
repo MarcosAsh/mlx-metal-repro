@@ -1,4 +1,4 @@
-name: conv fixes
+name: conv metal padding
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 6a4891e5
+      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 5beed19d
       - name: Apply the new tests only
         if: matrix.variant == 'main'
         run: |
@@ -44,10 +44,6 @@ jobs:
         continue-on-error: true
       - name: Small-kd test with the new end padding block
         run: python -m unittest -v test_conv.TestConv.test_conv_3D_small_kd_decomposition
-        working-directory: mlx/python/tests
-        continue-on-error: true
-      - name: New shapeless grouped conv grad test
-        run: python -m unittest -v test_conv.TestConv.test_shapeless_compile_grouped_conv_grad
         working-directory: mlx/python/tests
         continue-on-error: true
       - name: Full test_conv

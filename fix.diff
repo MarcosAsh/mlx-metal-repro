@@ -34,40 +34,8 @@ index 00495961..3165c883 100644
      return small_kd_conv_3D_gpu(s, d, in, wt, out, conv_params, copies);
    }
  
-diff --git a/mlx/primitives.cpp b/mlx/primitives.cpp
-index 09170c19..694c8c33 100644
---- a/mlx/primitives.cpp
-+++ b/mlx/primitives.cpp
-@@ -1530,14 +1530,12 @@ std::vector<array> Convolution::vjp(
-   auto group_transpose =
-       [this](const array& x, int group_dim, int ax_a, int ax_b) {
-         if (groups_ > 1) {
--          auto shape = x.shape();
-           if (group_dim < 0) {
--            group_dim += shape.size();
-+            group_dim += x.ndim();
-           }
--          shape.insert(shape.begin() + group_dim, groups_);
--          shape[group_dim + 1] = shape[group_dim + 1] / groups_;
--          auto x_trans = swapaxes(
--              reshape(x, std::move(shape), stream()), ax_a, ax_b, stream());
-+          auto x_split = unflatten(
-+              x, group_dim, {groups_, x.shape(group_dim) / groups_}, stream());
-+          auto x_trans = swapaxes(x_split, ax_a, ax_b, stream());
-           return flatten(x_trans, group_dim, group_dim + 1, stream());
-         } else {
-           return swapaxes(x, 0, -1, stream());
-@@ -1577,7 +1575,7 @@ std::vector<array> Convolution::vjp(
-     }
-     // Grads for weight
-     else if (a == 1) {
--      if (in.shape(0) == 0) {
-+      if (in.shape(0) == 0 || wt.size() == 0) {
-         grads.push_back(zeros_like(wt, stream()));
-         continue;
-       }
 diff --git a/python/tests/test_conv.py b/python/tests/test_conv.py
-index c8bc86c9..0a045a4b 100644
+index 34012f5a..24bd8641 100644
 --- a/python/tests/test_conv.py
 +++ b/python/tests/test_conv.py
 @@ -1653,6 +1653,23 @@ class TestConv(mlx_tests.MLXTestCase):
@@ -94,11 +62,12 @@ index c8bc86c9..0a045a4b 100644
      def test_conv2d_large_filter_small_channels(self):
          x = mx.random.normal(shape=(1, 181, 181, 1))
          w = mx.random.normal(shape=(1, 182, 182, 1))
-@@ -1686,6 +1703,20 @@ class TestConv(mlx_tests.MLXTestCase):
+@@ -1686,6 +1703,21 @@ class TestConv(mlx_tests.MLXTestCase):
                      f"C{Cin}->{Cout} k{kd}{kh}{kw} flip={flip}",
                  )
  
 +        # Depth padding at the end must not read past the end of the input
++        # The NaNs after the input make any over-read show in the output
 +        D, H, W, C, kd = 4, 4, 4, 16, 3
 +        size = D * H * W * C
 +        storage = mx.concatenate([mx.ones(size), mx.full((size,), float("nan"))])
@@ -115,45 +84,3 @@ index c8bc86c9..0a045a4b 100644
      def test_grouped_conv_padding_stays_in_output(self):
          # groups takes the direct CPU kernel. Padding taller than the output
          # used to run the border loop past the buffer.
-@@ -1793,6 +1824,19 @@ class TestConv(mlx_tests.MLXTestCase):
-                 expected = mx.broadcast_to(expected * channels, x.shape)
-                 self.assertEqualArray(dx, expected, atol=0, rtol=0)
- 
-+    def test_shapeless_compile_grouped_conv_grad(self):
-+        def loss(x, w):
-+            return mx.conv2d(x, w, groups=2).sum()
-+
-+        grad_fn = mx.grad(loss, argnums=(0, 1))
-+        compiled_grad_fn = mx.compile(grad_fn, shapeless=True)
-+        w = mx.random.normal((4, 3, 3, 2))
-+        for n in [2, 3, 0]:
-+            x = mx.random.normal((n, 5, 5, 4))
-+            for out, expected in zip(compiled_grad_fn(x, w), grad_fn(x, w)):
-+                self.assertEqual(out.shape, expected.shape)
-+                self.assertTrue(mx.allclose(out, expected, atol=1e-5))
-+
- 
- if __name__ == "__main__":
-     mlx_tests.MLXTestRunner()
-diff --git a/tests/ops_tests.cpp b/tests/ops_tests.cpp
-index 4ff78610..0bc1e8c0 100644
---- a/tests/ops_tests.cpp
-+++ b/tests/ops_tests.cpp
-@@ -4546,6 +4546,17 @@ TEST_CASE("test conv empty batch weight gradients") {
-     CHECK_EQ(grad.dtype(), wt.dtype());
-     CHECK(array_equal(grad, zeros_like(wt)).item<bool>());
-   }
-+
-+  SUBCASE("no output channels") {
-+    auto in = ones({2, 5, 5, 3});
-+    auto wt = ones({0, 3, 3, 3});
-+    auto conv_w = [&](const std::vector<array>& primals) {
-+      return std::vector<array>{conv2d(in, primals[0])};
-+    };
-+    auto cotan = ones_like(conv_w({wt})[0]);
-+    auto grad = vjp(conv_w, {wt}, {cotan}).second[0];
-+    CHECK_EQ(grad.shape(), wt.shape());
-+  }
- }
- 
- TEST_CASE("test trace") {
