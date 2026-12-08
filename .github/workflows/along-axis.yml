@@ -1,0 +1,48 @@
+name: along axis empty
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [main, fix]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout 1be94d84
+      - name: Apply the new tests only
+        if: matrix.variant == 'main'
+        run: git -C mlx apply --include='python/tests/*' ../fix.diff
+      - name: Apply the fix
+        if: matrix.variant != 'main'
+        run: git -C mlx apply ../fix.diff
+      - run: git -C mlx diff --stat && git -C mlx rev-parse HEAD
+      - run: pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip wheel ./mlx -w dist --no-deps
+      - run: pip install dist/*.whl
+      - run: python -c "import mlx.core as mx, platform; print(mx.__version__, platform.platform(), mx.default_device(), mx.device_info())"
+      - name: Probe on the default device
+        run: python probe.py
+        continue-on-error: true
+      - name: Take and put on the Metal and CPU streams
+        run: bash probe_cpu_gpu.sh
+        continue-on-error: true
+      - name: New tests
+        run: python -m unittest -v test_ops.TestOps.test_take_along_axis test_ops.TestOps.test_put_along_axis
+        working-directory: mlx/python/tests
+        continue-on-error: ${{ matrix.variant == 'main' }}
+      - name: New tests on the CPU
+        run: DEVICE=cpu python -m unittest -v test_ops.TestOps.test_take_along_axis test_ops.TestOps.test_put_along_axis
+        working-directory: mlx/python/tests
+        continue-on-error: ${{ matrix.variant == 'main' }}
+      - name: Full python suite
+        if: matrix.variant != 'main'
+        run: python -m unittest discover -s . 2>&1 | tail -60
+        shell: bash
+        working-directory: mlx/python/tests

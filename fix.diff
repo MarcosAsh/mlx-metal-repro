@@ -1,0 +1,110 @@
+diff --git a/mlx/ops.cpp b/mlx/ops.cpp
+index 94b4d677..b0741d6d 100644
+--- a/mlx/ops.cpp
++++ b/mlx/ops.cpp
+@@ -3937,6 +3937,12 @@ array take_along_axis(
+   auto inputs =
+       broadcast_arrays({a, indices}, std::vector<int>{axis - int(a.ndim())}, s);
+ 
++  // Check after the broadcast because another axis can make the indices empty
++  if (a.shape(axis) == 0 && inputs[1].size() != 0) {
++    throw std::invalid_argument(
++        "[take_along_axis] Cannot do a non-empty take from an empty axis.");
++  }
++
+   auto out_shape = inputs[1].shape();
+   return array(
+       std::move(out_shape),
+@@ -3964,10 +3970,6 @@ array scatter_axis(
+     throw std::invalid_argument(msg.str());
+   }
+ 
+-  if (a.size() == 0) {
+-    return a;
+-  }
+-
+   auto upd = astype(values, a.dtype(), s);
+ 
+   // Squeeze leading singletons out of update
+@@ -3983,6 +3985,15 @@ array scatter_axis(
+   // Broadcast src, indices, values while ignoring the take axis
+   inputs = broadcast_arrays(inputs, {axis - int(a.ndim())}, s);
+ 
++  // Check after the broadcast because another axis can make the indices empty
++  if (a.shape(axis) == 0 && inputs[1].size() != 0) {
++    throw std::invalid_argument(
++        prefix + " Cannot do a non-empty scatter into an empty axis.");
++  }
++  if (a.size() == 0) {
++    return a;
++  }
++
+   auto out_shape = inputs[0].shape();
+   return array(
+       std::move(out_shape),
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index c11dffbf..dfdb2184 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -1703,6 +1703,19 @@ class TestOps(mlx_tests.MLXTestCase):
+             out_mlx = mx.take_along_axis(a_mlx, mx.reshape(idx_mlx, shape), axis=ax)
+             self.assertTrue(np.array_equal(out_np, np.array(out_mlx)))
+ 
++        # Take along an empty axis works only with empty indices
++        a = mx.zeros((3, 0))
++        with self.assertRaises(ValueError):
++            mx.take_along_axis(a, mx.zeros((3, 2), mx.int32), axis=1)
++        with self.assertRaises(ValueError):
++            mx.take_along_axis(a, mx.zeros((2,), mx.int32), axis=None)
++        out = mx.take_along_axis(a, mx.zeros((3, 0), mx.int32), axis=1)
++        mx.eval(out)
++        self.assertEqual(out.shape, (3, 0))
++        out = mx.take_along_axis(mx.zeros((0, 0)), mx.zeros((1, 2), mx.int32), axis=1)
++        mx.eval(out)
++        self.assertEqual(out.shape, (0, 2))
++
+     def test_indexing_large_strided_view(self):
+         # A strided view whose logical size fits int32 can still reach past
+         # INT32_MAX elements through its strides; indexing ops must use 64-bit
+@@ -1811,6 +1824,20 @@ class TestOps(mlx_tests.MLXTestCase):
+         self.assertEqual(b.size, 0)
+         self.assertEqual(b.shape, a.shape)
+ 
++        # Put along an empty axis works only with empty indices
++        a = mx.zeros((3, 0))
++        with self.assertRaises(ValueError):
++            mx.put_along_axis(a, mx.zeros((3, 2), mx.int32), mx.array(1.0), axis=1)
++        with self.assertRaises(ValueError):
++            mx.put_along_axis(a, mx.zeros((2,), mx.int32), mx.array(1.0), axis=None)
++        out = mx.put_along_axis(a, mx.zeros((3, 0), mx.int32), mx.array(1.0), axis=1)
++        mx.eval(out)
++        self.assertEqual(out.shape, (3, 0))
++        a = mx.zeros((0, 0))
++        out = mx.put_along_axis(a, mx.zeros((1, 2), mx.int32), mx.array(1.0), axis=1)
++        mx.eval(out)
++        self.assertEqual(out.shape, (0, 0))
++
+         # 64-bit outputs are not supported by the Metal scatter and should
+         # raise a clean error rather than failing the Metal JIT build. The CPU
+         # and CUDA backends handle them fine.
+diff --git a/tests/ops_tests.cpp b/tests/ops_tests.cpp
+index 4ff78610..f69674ba 100644
+--- a/tests/ops_tests.cpp
++++ b/tests/ops_tests.cpp
+@@ -2566,6 +2566,7 @@ TEST_CASE("test take along axis") {
+   // Empty arrays
+   a = reshape(array({}), {1, 0});
+   CHECK_THROWS(take_along_axis(a, array({1}), 0));
++  CHECK_THROWS(take_along_axis(a, array({0}, {1, 1}), 1));
+ 
+   out = take_along_axis(a, reshape(array({1}), {1, 1}), 0);
+   eval(out); // Make sure it runs
+@@ -2632,6 +2633,8 @@ TEST_CASE("test put along axis") {
+   // Empty arrays
+   a = reshape(array({}), {1, 0});
+   CHECK_THROWS(put_along_axis(a, array({1}), array({0}), 0));
++  CHECK_THROWS(put_along_axis(a, array({0}, {1, 1}), array({0}), 1));
++  CHECK_THROWS(scatter_add_axis(a, array({0}, {1, 1}), array({0}), 1));
+ 
+   auto inds = reshape(astype(array({}), int32), {1, 0});
+   out = take_along_axis(a, inds, 0);
