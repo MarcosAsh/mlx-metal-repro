@@ -1,0 +1,35 @@
+name: fresh install on Apple silicon
+on:
+  push:
+    branches: [fresh-install-1210]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install keras, keras-hub and keras-mlx in a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install keras keras-hub keras-mlx
+          "$RUNNER_TEMP/clean/bin/pip" list | grep -iE '^(keras|mlx|numpy|tensorflow|torch|jax)'
+          uname -m && sw_vers -productVersion
+      - name: Train, save and load a model
+        env:
+          KERAS_BACKEND: mlx
+          KERAS_HOME: ${{ runner.temp }}/keras-home
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/clean/bin/python" "$GITHUB_WORKSPACE/smoke.py"
+      - name: Generate text with KerasHub
+        env:
+          KERAS_HOME: ${{ runner.temp }}/keras-home
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/clean/bin/python" "$GITHUB_WORKSPACE/hub_smoke.py"
