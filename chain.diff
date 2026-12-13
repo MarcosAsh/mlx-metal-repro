@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 2f4077b..e1897dc 100644
+index 2f4077b..457700d 100644
 --- a/README.md
 +++ b/README.md
-@@ -141,17 +141,15 @@ the first import.
+@@ -141,17 +141,17 @@ the first import.
    as on the JAX backend. Pass a `keras.random.SeedGenerator` as the seed.
  - A custom `train_step`, `test_step` or `predict_step` takes `(state, data)`,
    as on the JAX backend.
@@ -18,19 +18,21 @@ index 2f4077b..e1897dc 100644
 -  the same reads in the same order. Layer output layouts can split only the
 -  batch axis.
 +- `DataParallel` and `ModelParallel` run one process per device. Training
-+  sharded variables needs a built-in elementwise optimizer such as SGD or
-+  Adam, and does not support `clipnorm`, `global_clipnorm`, constraints on
-+  sharded variables, a custom `train_step`, sharded metrics or
-+  `mixed_float16`. Layer output layouts can split only the batch axis.
++  sharded variables needs a built-in optimizer that updates each element on
++  its own, such as SGD or Adam, and does not support `clipnorm`,
++  `global_clipnorm`, constraints on sharded variables, a custom
++  `train_step`, sharded metrics or `mixed_float16`. Layer output layouts can
++  split only the batch axis.
 +- Every process must make the same calls on a model, in the same build
 +  state, and the same reads of sharded variables, or they wait for each other
 +  forever. Outside a distribution scope, `fit()`, `train_on_batch()` and
-+  `evaluate()` raise on sharded variables.
++  `evaluate()` raise on sharded variables. The first train step that assigns
++  a float non-trainable value runs again, Python side effects included.
  - An MLX array can't be evaluated on a thread other than the one that created
    it, so Keras utilities that build batches on a Grain worker thread, such as
    `image_dataset_from_directory` with Grain, fail.
 diff --git a/integration_tests/data_parallel_test.py b/integration_tests/data_parallel_test.py
-index 044930a..fc41643 100644
+index 044930a..5639536 100644
 --- a/integration_tests/data_parallel_test.py
 +++ b/integration_tests/data_parallel_test.py
 @@ -26,6 +26,7 @@ import keras
@@ -84,7 +86,7 @@ index 044930a..fc41643 100644
      ):
          yield
  
-@@ -1092,6 +1122,599 @@ def _sharded_conditional_state_worker(assigning_rank):
+@@ -1092,6 +1122,601 @@ def _sharded_conditional_state_worker(assigning_rank):
      }
  
  
@@ -258,10 +260,12 @@ index 044930a..fc41643 100644
 +            return {"error": str(error)}
 +    if case == "evaluate_sync":
 +        model = _voted_batches_model()
-+        evaluated = model.evaluate(
-+            x, y, batch_size=1, callbacks=[_SyncOnProcess0()], verbose=0
-+        )
-+        return {"evaluated": evaluated}
++        gathers, patch = _recorded("all_gather")
++        with patch:
++            evaluated = model.evaluate(
++                x, y, batch_size=1, callbacks=[_SyncOnProcess0()], verbose=0
++            )
++        return {"evaluated": evaluated, "gathers": len(gathers)}
 +    if case.startswith("evaluate_assign_"):
 +        return _evaluate_with_assign(case.removeprefix("evaluate_assign_"))
 +    if case == "unscoped_evaluate":
@@ -684,7 +688,7 @@ index 044930a..fc41643 100644
  def _worker(out_dir, kind, *args):
      keras.distribution.initialize()
      workers = {
-@@ -1106,6 +1729,16 @@ def _worker(out_dir, kind, *args):
+@@ -1106,6 +1731,16 @@ def _worker(out_dir, kind, *args):
          "grown": _grown_worker,
          "batch_state": _batch_state_worker,
          "sharded_conditional_state": _sharded_conditional_state_worker,
@@ -701,7 +705,7 @@ index 044930a..fc41643 100644
      }
      if kind in workers:
          results = workers[kind](*args)
-@@ -1381,19 +2014,77 @@ class DataParallelTest(testing.TestCase):
+@@ -1381,19 +2016,77 @@ class DataParallelTest(testing.TestCase):
          model.compile(optimizer="sgd", loss="mse")
          averaged = []
  
@@ -784,7 +788,46 @@ index 044930a..fc41643 100644
  
      def test_unit_axis_layout_is_replicated(self):
          mesh = keras.distribution.DeviceMesh(
-@@ -1529,23 +2220,11 @@ class DataParallelTest(testing.TestCase):
+@@ -1427,15 +2120,9 @@ class DataParallelTest(testing.TestCase):
+             keras.distribution.distribute_tensor(np.ones((4,)), layout)
+ 
+     def test_ternary_dense_with_a_sharded_kernel_cannot_quantize(self):
+-        mesh = keras.distribution.DeviceMesh(
+-            (1, 2), ["batch", "model"], ["cpu:0", "cpu:1"]
+-        )
+-        layout_map = keras.distribution.LayoutMap(mesh)
++        layout_map = keras.distribution.LayoutMap(_model_mesh())
+         layout_map[".*kernel"] = (None, "model")
+-        with (
+-            mock.patch.object(backend_dlib, "num_processes", lambda: 2),
+-            mock.patch.object(backend_dlib, "process_id", lambda: 0),
+-        ):
++        with _as_process_0():
+             keras.distribution.set_distribution(
+                 keras.distribution.ModelParallel(layout_map=layout_map)
+             )
+@@ -1507,18 +2194,12 @@ class DataParallelTest(testing.TestCase):
+     def test_sharded_training_raises_before_collectives(
+         self, make_kwargs, message
+     ):
+-        mesh = keras.distribution.DeviceMesh(
+-            (1, 2), ["batch", "model"], ["cpu:0", "cpu:1"]
+-        )
+         x, y = _data()
+         # Shard as process 0 of 2. The error comes before any collective.
+-        with (
+-            mock.patch.object(backend_dlib, "num_processes", lambda: 2),
+-            mock.patch.object(backend_dlib, "process_id", lambda: 0),
+-        ):
++        with _as_process_0():
+             keras.distribution.set_distribution(
+                 keras.distribution.ModelParallel(
+-                    layout_map=_sharded_layout_map(mesh)
++                    layout_map=_sharded_layout_map(_model_mesh())
+                 )
+             )
+             model = _sharded_model(norm=False, **make_kwargs())
+@@ -1529,23 +2210,11 @@ class DataParallelTest(testing.TestCase):
                  model.fit(_Batches(x, y), verbose=0)
  
      def test_sharded_training_needs_the_distribution(self):
@@ -810,7 +853,7 @@ index 044930a..fc41643 100644
                  with (
                      self.subTest(optimizer=optimizer),
                      _no_collectives(),
-@@ -1553,6 +2232,72 @@ class DataParallelTest(testing.TestCase):
+@@ -1553,21 +2222,80 @@ class DataParallelTest(testing.TestCase):
                  ):
                      model.fit(_Batches(x, y), verbose=0)
  
@@ -866,8 +909,7 @@ index 044930a..fc41643 100644
 +        x, _ = _data()
 +        with _as_process_0():
 +            model = keras.Sequential([Sharded()])
-+            # ScheduleFreeAdamW reads the weights when it builds its slots.
-+            model.compile(optimizer="ScheduleFreeAdamW", loss="mse")
++            model.compile(optimizer="adam", loss="mse")
 +            with (
 +                _no_collectives(),
 +                self.assertRaisesRegex(
@@ -881,9 +923,26 @@ index 044930a..fc41643 100644
 +            self.assertIsNotNone(model.layers[0].kernel._shard)
 +
      def test_sharded_slots_need_sharded_variables(self):
-         mesh = keras.distribution.DeviceMesh(
-             (1, 2), ["batch", "model"], ["cpu:0", "cpu:1"]
-@@ -1601,6 +2346,19 @@ class DataParallelTest(testing.TestCase):
+-        mesh = keras.distribution.DeviceMesh(
+-            (1, 2), ["batch", "model"], ["cpu:0", "cpu:1"]
+-        )
+-        layout_map = keras.distribution.LayoutMap(mesh)
++        layout_map = keras.distribution.LayoutMap(_model_mesh())
+         # Matches both kernels and their slots, but the first kernel is built
+         # whole, so its slots take the layout of the second.
+         layout_map[".*(first|second).kernel.*"] = (None, "model")
+         first = keras.layers.Dense(8, name="first")
+         first.build((None, 4))
+         x, y = _data()
+-        with (
+-            mock.patch.object(backend_dlib, "num_processes", lambda: 2),
+-            mock.patch.object(backend_dlib, "process_id", lambda: 0),
+-        ):
++        with _as_process_0():
+             keras.distribution.set_distribution(
+                 keras.distribution.ModelParallel(layout_map=layout_map)
+             )
+@@ -1601,6 +2329,19 @@ class DataParallelTest(testing.TestCase):
          self.assertAllClose(model.predict(x, verbose=0), expected)
          self.assertAllClose(model.predict_on_batch(x), expected)
  
@@ -903,7 +962,46 @@ index 044930a..fc41643 100644
      def test_predict_reads_variables_after_callbacks(self):
          model = keras.Sequential(
              [
-@@ -2044,6 +2802,205 @@ class DataParallelTest(testing.TestCase):
+@@ -1619,17 +2360,11 @@ class DataParallelTest(testing.TestCase):
+         self.assertAllClose(predicted, [[3.0]])
+ 
+     def test_sharded_training_checks_a_late_built_model(self):
+-        mesh = keras.distribution.DeviceMesh(
+-            (1, 2), ["batch", "model"], ["cpu:0", "cpu:1"]
+-        )
+         x, y = _data()
+-        with (
+-            mock.patch.object(backend_dlib, "num_processes", lambda: 2),
+-            mock.patch.object(backend_dlib, "process_id", lambda: 0),
+-        ):
++        with _as_process_0():
+             keras.distribution.set_distribution(
+                 keras.distribution.ModelParallel(
+-                    layout_map=_sharded_layout_map(mesh)
++                    layout_map=_sharded_layout_map(_model_mesh())
+                 )
+             )
+             optimizer = keras.optimizers.Adam(global_clipnorm=1.0)
+@@ -1667,16 +2402,10 @@ class DataParallelTest(testing.TestCase):
+                 model.train_on_batch(x[:8], y[:8])
+ 
+     def test_predict_with_a_sharded_metric(self):
+-        mesh = keras.distribution.DeviceMesh(
+-            (1, 2), ["batch", "model"], ["cpu:0", "cpu:1"]
+-        )
+-        layout_map = keras.distribution.LayoutMap(mesh)
++        layout_map = keras.distribution.LayoutMap(_model_mesh())
+         layout_map[".*counts"] = ("model",)
+         x, y = _data()
+-        with (
+-            mock.patch.object(backend_dlib, "num_processes", lambda: 2),
+-            mock.patch.object(backend_dlib, "process_id", lambda: 0),
+-        ):
++        with _as_process_0():
+             keras.distribution.set_distribution(
+                 keras.distribution.ModelParallel(layout_map=layout_map)
+             )
+@@ -2044,6 +2773,207 @@ class DataParallelTest(testing.TestCase):
              self.assertAllEqual(result["count"], [1.5] * 4)
          self.assertAllEqual(results[0]["weights"], results[1]["weights"])
  
@@ -945,6 +1043,8 @@ index 044930a..fc41643 100644
 +        _, results = self._voted_batches("evaluate_sync")
 +        for result in results:
 +            self.assertAllClose(result["evaluated"], 0.0)
++            # Once for the first batch, and again on both after the sync.
++            self.assertEqual(result["gathers"], 2)
 +
 +    @parameterized.named_parameters(
 +        ("bias", "bias"), ("kernel", "kernel"), ("state", "state")
@@ -1109,7 +1209,7 @@ index 044930a..fc41643 100644
      def test_sharded_layer_added_after_training(self):
          results = self._run_workers("grown")
          for jit_compile in (True, False):
-@@ -2080,9 +3037,10 @@ class DataParallelTest(testing.TestCase):
+@@ -2080,9 +3010,10 @@ class DataParallelTest(testing.TestCase):
              ):
                  self.assertIn(path, result["sharded"])
              self.assertEmpty(replicated[rank // 2]["sharded"])
@@ -1123,10 +1223,10 @@ index 044930a..fc41643 100644
              self.assertAllEqual(*result["frozen"])
  
 diff --git a/keras_mlx/src/distribution_lib.py b/keras_mlx/src/distribution_lib.py
-index 74ba7b3..32bfe9e 100644
+index 74ba7b3..2718c8c 100644
 --- a/keras_mlx/src/distribution_lib.py
 +++ b/keras_mlx/src/distribution_lib.py
-@@ -15,27 +15,57 @@ every layer inside the distribution scope. Training with sharded optimizer
+@@ -15,27 +15,67 @@ every layer inside the distribution scope. Training with sharded optimizer
  slots raises on a layer built outside it, even when its slots fit. Layer
  output layouts can split only the batch axis.
  
@@ -1148,24 +1248,27 @@ index 74ba7b3..32bfe9e 100644
 +Outside a distribution scope, `fit()`, `train_on_batch()` and `evaluate()`
 +raise on a model with sharded variables. A train step there has no process
 +group, so it would take each tile for the whole variable. `evaluate()` there
-+has no vote, so a callback that gets `self.model` on one process alone would
-+leave that process waiting in a gather. Other reads of a sharded variable
-+gather it, for example `predict()`, `test_on_batch()`, `numpy()`,
-+`get_weights()`, `save()` or calling the model, so every process must make
-+the same reads in the same order. Every process saves, each to its own path,
-+since they would all write a shared one at once. Each process keeps its own
-+tile of the initial value, so every process must initialize a sharded
-+variable to the same value. `keras.distribution.initialize()` syncs the
-+random seed for this.
++runs each process on its own batches, and their counts can differ. A
++callback's gather needs every process at the same batch, and voting on the
++count would leave batches out of each process's metrics. Other reads of a
++sharded variable gather it, for example `predict()`, `test_on_batch()`,
++`numpy()`, `get_weights()`, `save()` or calling the model, so every process
++must make the same reads in the same order. Every process saves, each to its
++own path, since they would all write a shared one at once. Each process keeps
++its own tile of the initial value, so every process must initialize a sharded
++variable to the same value. `keras.distribution.initialize()` syncs the random
++seed for this.
 +
 +In `evaluate()` and `predict()`, a callback that gets `self.model` on any
 +process, as one that reads the weights does, makes every process gather the
-+sharded variables again before the step of that batch. In the distribution
-+scope, `predict()` raises on a model that is not built yet when a process has
-+no batch, since that process cannot build it. While Keras infers shapes, as in
-+the builds that `fit()`, `evaluate()` and `predict()` run, a sharded variable
-+that already holds a value reads as zeros, so a `build()` that computes a
-+weight from one gets zeros.
++sharded variables again before the step of that batch. In `evaluate()`, a
++callback that assigns to a variable it kept, not one it got through
++`self.model`, keeps the assign only on processes that got `self.model` first.
++In the distribution scope, `predict()` raises on a model that is not built yet
++when a process has no batch, since that process cannot build it. While Keras
++infers shapes, as in the builds that `fit()`, `evaluate()` and `predict()`
++run, a sharded variable that already holds a value reads as zeros, so a
++`build()` that computes a weight from one gets zeros.
 +
 +Every process must make the same calls on a model, in the same build state.
 +The processes vote where their collectives could still differ: on the batch
@@ -1179,9 +1282,16 @@ index 74ba7b3..32bfe9e 100644
 +These break the contract and hang:
 +
 +- Compiling the model again, or creating weights or replacing a layer, on
-+  one process alone. A layer with no weights can build on one process.
++  one process alone. A layer with no weights can build on one process, but
++  `predict()` hangs on a model with no weights built on some processes only.
++- Different sharded layouts on each process. A train step raises on them
++  after the optimizer builds, so `evaluate()`, `predict()` and an optimizer
++  that reads the weights when it builds, such as `ScheduleFreeAdamW`, run
++  mismatched collectives first, which hang or give wrong values.
 +- Input that makes Keras raise on one process before the first vote, such as
-+  an empty array or generator.
++  an empty generator, or no batch on one process when the model, loss or
++  metrics still have to build. An empty array on a built model only makes
++  every process run no batches.
 +- In `predict()`, a callback that reads sharded weights at a batch that
 +  other processes do not have.
 +- Another `mx.compile` whose function gathers a sharded variable, or runs a
@@ -1199,7 +1309,7 @@ index 74ba7b3..32bfe9e 100644
  import json
  import math
  import numbers
-@@ -144,17 +174,116 @@ def initialize_rng():
+@@ -144,17 +184,116 @@ def initialize_rng():
      rng_utils.set_random_seed(broadcast(seed, group).item())
  
  
@@ -1318,7 +1428,7 @@ index 74ba7b3..32bfe9e 100644
  
  
  def broadcast(x, group):
-@@ -318,7 +447,7 @@ class _Shard:
+@@ -318,7 +457,7 @@ class _Shard:
              zeros = mx.full(tile.shape, -0.0, tile.dtype)
              value[self.slices] = mx.where(self.owner, tile, zeros)
              return all_sum(value, group).astype(tile.dtype)
@@ -1328,7 +1438,7 @@ index 74ba7b3..32bfe9e 100644
              tiles = tiles[self.order]
          # Pair each tile grid axis with its tile axis, then merge the pairs.
 diff --git a/keras_mlx/src/trainer.py b/keras_mlx/src/trainer.py
-index 4b5d2d5..16d855a 100644
+index 4b5d2d5..c736b37 100644
 --- a/keras_mlx/src/trainer.py
 +++ b/keras_mlx/src/trainer.py
 @@ -2,16 +2,17 @@ import contextlib
@@ -1425,7 +1535,7 @@ index 4b5d2d5..16d855a 100644
  
  
  def _to_tiles(variables, values):
-@@ -182,17 +202,34 @@ class Trainer(BaseTrainer):
+@@ -182,17 +202,33 @@ class Trainer(BaseTrainer):
          self.test_function = None
          self.predict_function = None
          self._state_synced = True
@@ -1445,7 +1555,6 @@ index 4b5d2d5..16d855a 100644
 +        # value, which the train step leaves here for `_compile_step()`.
 +        self._step_shares = None
 +        self._train_variables = ()
-+        self._defer_optimizer_build = False
 +
 +    def _has_sharded_variables(self, optimizer=True):
 +        """Return whether a model variable, or optimizer one, is sharded."""
@@ -1470,7 +1579,7 @@ index 4b5d2d5..16d855a 100644
  
      def state_sync(self):
          if not getattr(self, "_mlx_state", None) or self._state_synced:
-@@ -376,6 +413,44 @@ class Trainer(BaseTrainer):
+@@ -376,6 +412,44 @@ class Trainer(BaseTrainer):
              new_metrics_variables.append(new_v)
          return logs, new_metrics_variables
  
@@ -1515,7 +1624,7 @@ index 4b5d2d5..16d855a 100644
      def train_step(self, state, data):
          (
              trainable_variables,
-@@ -391,18 +466,10 @@ class Trainer(BaseTrainer):
+@@ -391,18 +465,10 @@ class Trainer(BaseTrainer):
              # The state holds tiles. The forward pass needs whole values.
              tiles = trainable_variables
              non_trainable_tiles = non_trainable_variables
@@ -1523,13 +1632,13 @@ index 4b5d2d5..16d855a 100644
 -            # collectives of the step before it.
 -            trainable_variables, gathered = _gather(
 -                self.trainable_variables, tiles, tree.flatten(state)
--            )
--            non_trainable_variables, gathered = _gather(
--                self.non_trainable_variables, non_trainable_tiles, gathered
 +            trainable_variables = _gather(self.trainable_variables, tiles)
 +            non_trainable_variables = _gather(
 +                self.non_trainable_variables, non_trainable_tiles
              )
+-            non_trainable_variables, gathered = _gather(
+-                self.non_trainable_variables, non_trainable_tiles, gathered
+-            )
 -            if not in_compiled_step():
 -                # An eager step can branch on local data and skip a gather, so
 -                # run them all now, in the same order on every process.
@@ -1537,7 +1646,7 @@ index 4b5d2d5..16d855a 100644
  
          def loss_and_updates(trainable, non_trainable, *args, **kwargs):
              outputs = self.compute_loss_and_updates(
-@@ -441,10 +508,11 @@ class Trainer(BaseTrainer):
+@@ -441,10 +507,11 @@ class Trainer(BaseTrainer):
                  optimizer_variables=optimizer_variables,
              )
              if group is not None:
@@ -1553,7 +1662,7 @@ index 4b5d2d5..16d855a 100644
              if sharded:
                  # The optimizer updates this process's tiles.
                  grads = _to_tiles(self.trainable_variables, grads)
-@@ -474,28 +542,10 @@ class Trainer(BaseTrainer):
+@@ -474,28 +541,10 @@ class Trainer(BaseTrainer):
                  training=True,
                  optimizer_variables=optimizer_variables,
              )
@@ -1586,7 +1695,7 @@ index 4b5d2d5..16d855a 100644
  
          if sharded:
              # The variables the step did not assign keep their tile.
-@@ -512,10 +562,6 @@ class Trainer(BaseTrainer):
+@@ -512,10 +561,6 @@ class Trainer(BaseTrainer):
          logs, metrics_variables = self._update_metrics_variables(
              metrics_variables, unscaled_loss, x, y, y_pred, sample_weight
          )
@@ -1597,7 +1706,7 @@ index 4b5d2d5..16d855a 100644
  
          state = (
              trainable_variables,
-@@ -523,10 +569,6 @@ class Trainer(BaseTrainer):
+@@ -523,10 +568,6 @@ class Trainer(BaseTrainer):
              optimizer_variables,
              metrics_variables,
          )
@@ -1608,21 +1717,23 @@ index 4b5d2d5..16d855a 100644
          return logs, state
  
      def test_step(self, state, data):
-@@ -642,18 +684,51 @@ class Trainer(BaseTrainer):
+@@ -642,18 +683,36 @@ class Trainer(BaseTrainer):
                      f"variables. Received: paths={whole}"
                  )
  
 -    def _check_sharded_scope(self):
 -        """Raise when sharded variables cannot train, before any gather."""
 -        if not self._has_sharded_variables():
-+    def _check_sharded_scope(self, method, training=False):
-+        """Raise if sharded variables cannot run `method`, before any gather.
++    def _check_sharded_scope(self, method):
++        """Raise on every process if sharded variables cannot run `method`.
 +
 +        Outside a distribution, a train step takes each tile for the whole
-+        variable, and `evaluate()` has no vote on a callback sync.
++        variable, and `evaluate()` cannot keep the processes in step.
 +        """
 +        if distribution_lib.num_processes() == 1:
 +            return
++        # Only a train step reads the optimizer variables.
++        training = method in ("fit", "train_on_batch", "make_train_function")
 +        if not self._has_sharded_variables(optimizer=training):
              return
          if distribution() is None:
@@ -1638,36 +1749,19 @@ index 4b5d2d5..16d855a 100644
 -        self._check_sharded_training()
 +        if training:
 +            self._check_sharded_training()
++            self._check_sharded_options()
 +
-+    def _symbolic_build(
-+        self, iterator=None, data_batch=None, method=None, training=False
-+    ):
-+        """Build like Keras, checking the scope for `method` when given.
-+
-+        The check runs after the model builds, which can add sharded
-+        variables, and before the optimizer builds, which can read them.
-+        """
-+        if method is None:
-+            return super()._symbolic_build(iterator, data_batch)
-+        self._defer_optimizer_build = True
-+        try:
-+            super()._symbolic_build(iterator, data_batch)
-+        finally:
-+            self._defer_optimizer_build = False
-+        self._check_sharded_scope(method, training=training)
-+        if self.optimizer is not None and not self.optimizer.built:
-+            self.optimizer.build(self.trainable_variables)
-+
-+    def _get_unbuilt_components(self):
-+        unbuilt = super()._get_unbuilt_components()
-+        if self._defer_optimizer_build:
-+            # `_symbolic_build()` builds it after the scope check.
-+            return (*unbuilt[:3], False)
-+        return unbuilt
++    def _build_and_check(self, method, iterator=None, data_batch=None):
++        """Build like Keras, then check `method` again if anything built."""
++        if not any(self._get_unbuilt_components()):
++            return
++        self._symbolic_build(iterator=iterator, data_batch=data_batch)
++        # The build can add sharded variables.
++        self._check_sharded_scope(method)
  
      def _check_sharded_options(self):
          # Options and constraints can change after the train function is made.
-@@ -673,29 +748,37 @@ class Trainer(BaseTrainer):
+@@ -673,29 +732,37 @@ class Trainer(BaseTrainer):
                      f"constraint={v.constraint}"
                  )
  
@@ -1721,7 +1815,7 @@ index 4b5d2d5..16d855a 100644
          for v in variables:
              if v._shard is None:
                  v.assign(distribution_lib.broadcast(v.value, group))
-@@ -782,26 +865,48 @@ class Trainer(BaseTrainer):
+@@ -782,26 +849,48 @@ class Trainer(BaseTrainer):
              if key not in before:
                  _TRACE_ARRAYS[key] = value
  
@@ -1768,7 +1862,8 @@ index 4b5d2d5..16d855a 100644
 +                # trace.
 +                before = self._captured_arrays()
 +                self._eval_captured_arrays(before)
-+                try:
+                 try:
+-                    return compiled(state, data)
 +                    if not chain:
 +                        return flagged_step(state, data)
 +                    # The agreed indices are only part of the cache key.
@@ -1782,13 +1877,12 @@ index 4b5d2d5..16d855a 100644
 +
 +        def compiled_step(state, data, *chain):
 +            if compiled is not None and self.jit_compile:
-                 try:
--                    return compiled(state, data)
++                try:
 +                    return compiled(state, data, *chain)
                  except UnboundedLoopError as e:
                      # Every step function of the model reads this.
                      self.jit_compile = False
-@@ -810,20 +915,112 @@ class Trainer(BaseTrainer):
+@@ -810,20 +899,109 @@ class Trainer(BaseTrainer):
                          "`maximum_iterations`, or `jit_compile=False` to "
                          "`compile()`, to silence this warning."
                      )
@@ -1872,11 +1966,10 @@ index 4b5d2d5..16d855a 100644
      def make_train_function(self, force=False):
          # Checked on every call, since layers can be added after a step.
          self._check_sharded_metrics()
-         if self._has_sharded_variables():
+-        if self._has_sharded_variables():
 -            self._check_sharded_scope()
-+            self._check_sharded_scope("make_train_function")
-+            self._check_sharded_training()
-             self._check_sharded_options()
+-            self._check_sharded_options()
++        self._check_sharded_scope("make_train_function")
 +        group = _replica_group()
 +        if group is not None:
 +            variables = (
@@ -1905,30 +1998,28 @@ index 4b5d2d5..16d855a 100644
  
          step_function = self._make_function(train_step)
          self.train_function = step_function
-@@ -900,6 +1097,9 @@ class Trainer(BaseTrainer):
+@@ -900,6 +1078,9 @@ class Trainer(BaseTrainer):
                  val_sample_weight,
              ) = data_adapter_utils.unpack_x_y_sample_weight(validation_data)
  
 +        # Before the iterator, which can take batches from a generator, and
 +        # the build, since some optimizers read the weights when they build.
-+        self._check_sharded_scope("fit", training=True)
++        self._check_sharded_scope("fit")
          # Create an iterator that yields batches for one epoch.
          epoch_iterator = MLXEpochIterator(
              x=x,
-@@ -912,9 +1112,9 @@ class Trainer(BaseTrainer):
+@@ -912,9 +1093,7 @@ class Trainer(BaseTrainer):
              steps_per_execution=self.steps_per_execution,
          )
  
 -        # Some optimizers read the weights when they build.
 -        self._check_sharded_scope()
 -        self._symbolic_build(iterator=epoch_iterator)
-+        self._symbolic_build(
-+            iterator=epoch_iterator, method="fit", training=True
-+        )
++        self._build_and_check("fit", iterator=epoch_iterator)
          epoch_iterator.reset()
          # Set after the build, so building runs no collective.
          epoch_iterator.group = _replica_group()
-@@ -1068,6 +1268,8 @@ class Trainer(BaseTrainer):
+@@ -1068,6 +1247,8 @@ class Trainer(BaseTrainer):
          use_cached_eval_dataset = kwargs.pop("_use_cached_eval_dataset", False)
          if kwargs:
              raise ValueError(f"Arguments not recognized: {kwargs}")
@@ -1937,21 +2028,21 @@ index 4b5d2d5..16d855a 100644
          if use_cached_eval_dataset:
              epoch_iterator = self._eval_epoch_iterator
              # Clear the last validation's group so the build doesn't vote.
-@@ -1084,7 +1286,7 @@ class Trainer(BaseTrainer):
+@@ -1084,7 +1265,7 @@ class Trainer(BaseTrainer):
                  steps_per_execution=self.steps_per_execution,
              )
  
 -        self._symbolic_build(iterator=epoch_iterator)
-+        self._symbolic_build(iterator=epoch_iterator, method="evaluate")
++        self._build_and_check("evaluate", iterator=epoch_iterator)
          epoch_iterator.reset()
          # Set after the build, so building runs no collective.
          epoch_iterator.group = _replica_group()
-@@ -1107,14 +1309,26 @@ class Trainer(BaseTrainer):
+@@ -1107,14 +1288,26 @@ class Trainer(BaseTrainer):
          logs = {}
          self.reset_metrics()
  
-+        # The processes gather the sharded variables together, so a callback
-+        # sync on any of them makes all gather again.
++        # A callback sync on any process makes all gather the sharded
++        # variables again, so each batch votes once more after its count.
 +        gather_group = None
 +        if self._has_sharded_variables(optimizer=False):
 +            gather_group = epoch_iterator.group
@@ -1974,7 +2065,7 @@ index 4b5d2d5..16d855a 100644
                          state = self._get_mlx_state(
                              trainable_variables=True,
                              non_trainable_variables=True,
-@@ -1172,15 +1386,36 @@ class Trainer(BaseTrainer):
+@@ -1172,15 +1365,36 @@ class Trainer(BaseTrainer):
              steps_per_execution=self.steps_per_execution,
          )
  
@@ -2016,7 +2107,7 @@ index 4b5d2d5..16d855a 100644
  
          # Container that configures and calls callbacks.
          if not isinstance(callbacks, callbacks_module.CallbackList):
-@@ -1223,6 +1458,19 @@ class Trainer(BaseTrainer):
+@@ -1223,6 +1437,19 @@ class Trainer(BaseTrainer):
              self._state_synced = False
              return state
  
@@ -2036,7 +2127,7 @@ index 4b5d2d5..16d855a 100644
          self._state_synced = True
          outputs = None
          non_trainable_variables = None
-@@ -1230,8 +1478,9 @@ class Trainer(BaseTrainer):
+@@ -1230,8 +1457,9 @@ class Trainer(BaseTrainer):
              with epoch_iterator.catch_stop_iteration():
                  for begin_step, end_step, data in epoch_iterator:
                      callbacks.on_predict_batch_begin(begin_step)
@@ -2047,7 +2138,7 @@ index 4b5d2d5..16d855a 100644
                          state = get_state()
                      batch_outputs, state = self.predict_function(
                          state, iter(data)
-@@ -1250,14 +1499,14 @@ class Trainer(BaseTrainer):
+@@ -1250,14 +1478,14 @@ class Trainer(BaseTrainer):
                      )
                      if self.stop_predicting:
                          break
@@ -2070,21 +2161,19 @@ index 4b5d2d5..16d855a 100644
          finally:
              # Reattach the purged variables even if a step or callback raises.
              self.state_sync()
-@@ -1300,9 +1549,11 @@ class Trainer(BaseTrainer):
+@@ -1300,9 +1528,9 @@ class Trainer(BaseTrainer):
              )
              yield _data_to_mlx(packed_data)
  
 -        self._check_sharded_scope()
-+        self._check_sharded_scope("train_on_batch", training=True)
++        self._check_sharded_scope("train_on_batch")
          # Maybe build model
 -        self._symbolic_build(data_batch=next(data()))
-+        self._symbolic_build(
-+            data_batch=next(data()), method="train_on_batch", training=True
-+        )
++        self._build_and_check("train_on_batch", data_batch=next(data()))
          self.make_train_function()
          self.reset_metrics()
  
-@@ -1386,9 +1637,7 @@ class Trainer(BaseTrainer):
+@@ -1386,9 +1614,7 @@ class Trainer(BaseTrainer):
  
      def predict_on_batch(self, x):
          if not all(layer.built for layer in self._flatten_layers()):
@@ -2095,7 +2184,7 @@ index 4b5d2d5..16d855a 100644
          self.make_predict_function()
          state = self._get_mlx_state(
              trainable_variables=True,
-@@ -1511,6 +1760,7 @@ class MLXEpochIterator(EpochIterator):
+@@ -1511,6 +1737,7 @@ class MLXEpochIterator(EpochIterator):
          return self._vote(-1 if stop else 0) < 0
  
      def _vote(self, count):
