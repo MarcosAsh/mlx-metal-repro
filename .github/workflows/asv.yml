@@ -1,0 +1,34 @@
+name: as_strided vmap
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        patched: [false, true]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: git clone https://github.com/ml-explore/mlx.git mlx && git -C mlx checkout dd1e87f23
+      - name: Apply the new test only
+        if: ${{ !matrix.patched }}
+        run: git -C mlx apply --include='python/tests/*' ../as-strided-vmap.diff
+      - name: Apply the full diff
+        if: matrix.patched
+        run: git -C mlx apply ../as-strided-vmap.diff
+      - run: git -C mlx diff --stat
+      - run: pip install numpy && CMAKE_BUILD_PARALLEL_LEVEL=4 pip install ./mlx
+      - run: python -c "import mlx.core as mx; print(mx.__version__, mx.default_device())"
+      - run: python -m unittest -v test_vmap
+        working-directory: mlx/python/tests
+      - if: matrix.patched
+        run: python -m unittest discover -s . 2>&1 | tail -40
+        working-directory: mlx/python/tests
+        continue-on-error: true
